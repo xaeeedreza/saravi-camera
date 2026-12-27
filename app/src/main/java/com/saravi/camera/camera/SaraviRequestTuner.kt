@@ -180,8 +180,10 @@ object SaraviRequestTuner {
         safeSet {
             val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
             if (afModes != null) {
-                // Only lock hardware lens focus to manual diopters when user explicitly drags focus slider!
-                val wantManualFocus = tuning.manualFocusOverride &&
+                // Ban CONTROL_AF_MODE_OFF on LIMITED/LEGACY HALs (Galaxy A07 LENS_FOCUS_DISTANCE is uncalibrated
+                // and optically defocuses the entire frame before the GPU shader runs!).
+                val wantManualFocus = isFullOrLevel3 &&
+                    tuning.manualFocusOverride &&
                     sensor.minFocusDistance > 0.1f &&
                     afModes.contains(CaptureRequest.CONTROL_AF_MODE_OFF)
                 if (wantManualFocus) {

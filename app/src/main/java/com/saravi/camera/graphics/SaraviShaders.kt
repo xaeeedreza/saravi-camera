@@ -57,6 +57,8 @@ precision mediump float;
         uniform samplerExternalOES uCameraTex;
         uniform sampler2D uMaskTex;
         uniform float uHasAiMask;
+        uniform sampler2D uBlurTex;
+        uniform float uHasBlurTex;
         uniform vec2 uTexelSize;
         uniform float uShaderZoom;
         uniform float uDenoiseStrength;
@@ -162,14 +164,14 @@ precision mediump float;
 
         float computeDualPlaneCoc(vec2 uv, vec3 yccC) {
             if (uBokehStrength <= 0.01) return 0.0;
-            vec2 rel = (uv - uFocusPoint) / max(uFocusRadii, vec2(0.14));
+            vec2 rel = (uv - uFocusPoint) / max(uFocusRadii, vec2(0.08));
             float radialDist = length(rel);
-            float coreZone = 1.0 - smoothstep(0.58, 1.28, radialDist);
+            float coreZone = 1.0 - smoothstep(0.62, 1.18, radialDist);
 
             // Edge-aware color affinity around tapped object (isolates ANY tapped object, not only faces)
             vec3 tapYcc = rgbToYCbCr(uTapColor);
             float colorAffinity = 1.0 - smoothstep(0.05, 0.22, length(yccC.yz - tapYcc.yz) * 1.5 + abs(yccC.x - tapYcc.x) * 0.45);
-            float tapZone = max(coreZone, colorAffinity * (1.0 - smoothstep(0.75, 1.75, radialDist)) * 0.85);
+            float tapZone = max(coreZone, colorAffinity * (1.0 - smoothstep(0.75, 1.55, radialDist)) * 0.85);
 
             // Optional ML Kit AI person matte (flip Y because Bitmap mask origin is top-left)
             float aiMask = 0.0;
@@ -235,11 +237,13 @@ precision mediump float;
                 color = clamp(color + (color - wideBlur) * (0.28 * uClaheBoost), 0.0, 1.0);
             }
 
-            // 3. AI-Matte + Selective Color-Affinity Dual-Plane 13-Tap Disc Bokeh
+            // 3. 2-Pass GPU FBO 121-Tap Separable Selective-Focus Bokeh (with disc fallback)
             float coc = computeDualPlaneCoc(vViewUv, yccC);
             if (coc > 0.02) {
-                vec3 blurred = sampleDiscBokeh13(vTexCoord, mix(4.0, 30.0, coc));
-                color = mix(color, blurred, clamp(coc * 1.25, 0.0, 1.0));
+                vec3 blurred = (uHasBlurTex > 0.5)
+                    ? texture(uBlurTex, vViewUv).rgb
+                    : sampleDiscBokeh13(vTexCoord, mix(4.0, 30.0, coc));
+                color = mix(color, blurred, clamp(coc, 0.0, 1.0));
             }
             if (uPortraitLight > 0.01) {
                 vec2 rel = (vViewUv - uFocusPoint) / max(uFocusRadii, vec2(0.10));
@@ -350,6 +354,8 @@ precision mediump float;
         uniform samplerExternalOES uCameraTex;
         uniform sampler2D uMaskTex;
         uniform float uHasAiMask;
+        uniform sampler2D uBlurTex;
+        uniform float uHasBlurTex;
         uniform vec2 uTexelSize;
         uniform float uShaderZoom;
         uniform float uDenoiseStrength;
@@ -437,12 +443,12 @@ precision mediump float;
             color = clamp(color + (color - avgN) * sharpAmt, 0.0, 1.0);
 
             if (uBokehStrength > 0.02) {
-                vec2 rel = (vViewUv - uFocusPoint) / max(uFocusRadii, vec2(0.14));
+                vec2 rel = (vViewUv - uFocusPoint) / max(uFocusRadii, vec2(0.08));
                 float radialDist = length(rel);
-                float coreZone = 1.0 - smoothstep(0.58, 1.28, radialDist);
+                float coreZone = 1.0 - smoothstep(0.62, 1.18, radialDist);
                 vec3 tapYcc = rgbToYCbCr(uTapColor);
                 float colorAffinity = 1.0 - smoothstep(0.05, 0.22, length(yccC.yz - tapYcc.yz) * 1.5 + abs(yccC.x - tapYcc.x) * 0.45);
-                float tapZone = max(coreZone, colorAffinity * (1.0 - smoothstep(0.75, 1.75, radialDist)) * 0.85);
+                float tapZone = max(coreZone, colorAffinity * (1.0 - smoothstep(0.75, 1.55, radialDist)) * 0.85);
                 float aiMask = (uHasAiMask > 0.5) ? texture2D(uMaskTex, vec2(vViewUv.x, 1.0 - vViewUv.y)).r : 0.0;
                 float focusZone = (uHasAiMask > 0.5)
                     ? max(smoothstep(0.30, 0.65, aiMask), coreZone * 0.60)
@@ -451,7 +457,10 @@ precision mediump float;
                     ? focusZone * uBokehStrength
                     : (1.0 - focusZone) * uBokehStrength;
                 if (coc > 0.02) {
-                    color = mix(color, sampleDiscBokeh9(vTexCoord, mix(4.0, 26.0, coc)), clamp(coc * 1.25, 0.0, 1.0));
+                    vec3 blurred = (uHasBlurTex > 0.5)
+                        ? texture2D(uBlurTex, vViewUv).rgb
+                        : sampleDiscBokeh9(vTexCoord, mix(4.0, 26.0, coc));
+                    color = mix(color, blurred, clamp(coc, 0.0, 1.0));
                 }
             }
 
@@ -544,6 +553,101 @@ uniform samplerExternalOES uCameraTex;
 varying vec2 vTexCoord;
 void main() {
     gl_FragColor = vec4(texture2D(uCameraTex, vTexCoord).rgb, 1.0);
+}
+""".trimIndent()
+
+    // ----- 2-Pass GPU FBO Separable Blur Shaders (True 121-Tap Creamy Bokeh on GLES2 & GLES3) -----
+    val BLUR_COPY_FRAGMENT_ES3 = """
+#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+uniform samplerExternalOES uCameraTex;
+in vec2 vTexCoord;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(texture(uCameraTex, vTexCoord).rgb, 1.0);
+}
+""".trimIndent()
+
+    val BLUR_COPY_FRAGMENT_ES2 = """
+#version 100
+#extension GL_OES_EGL_image_external : require
+precision mediump float;
+uniform samplerExternalOES uCameraTex;
+varying vec2 vTexCoord;
+void main() {
+    gl_FragColor = vec4(texture2D(uCameraTex, vTexCoord).rgb, 1.0);
+}
+""".trimIndent()
+
+    val SEP_BLUR_VERTEX_ES3 = """
+#version 300 es
+precision highp float;
+in vec4 aPosition;
+in vec2 aTexCoord;
+out vec2 vUv;
+void main() {
+    gl_Position = aPosition;
+    vUv = aTexCoord;
+}
+""".trimIndent()
+
+    val SEP_BLUR_FRAGMENT_ES3 = """
+#version 300 es
+precision mediump float;
+uniform sampler2D uSourceTex;
+uniform vec2 uTexelStep;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+    vec3 sum = vec3(0.0);
+    sum += texture(uSourceTex, clamp(vUv - uTexelStep * 5.0, 0.001, 0.999)).rgb * 0.036;
+    sum += texture(uSourceTex, clamp(vUv - uTexelStep * 4.0, 0.001, 0.999)).rgb * 0.056;
+    sum += texture(uSourceTex, clamp(vUv - uTexelStep * 3.0, 0.001, 0.999)).rgb * 0.082;
+    sum += texture(uSourceTex, clamp(vUv - uTexelStep * 2.0, 0.001, 0.999)).rgb * 0.106;
+    sum += texture(uSourceTex, clamp(vUv - uTexelStep * 1.0, 0.001, 0.999)).rgb * 0.125;
+    sum += texture(uSourceTex, clamp(vUv, 0.001, 0.999)).rgb * 0.190;
+    sum += texture(uSourceTex, clamp(vUv + uTexelStep * 1.0, 0.001, 0.999)).rgb * 0.125;
+    sum += texture(uSourceTex, clamp(vUv + uTexelStep * 2.0, 0.001, 0.999)).rgb * 0.106;
+    sum += texture(uSourceTex, clamp(vUv + uTexelStep * 3.0, 0.001, 0.999)).rgb * 0.082;
+    sum += texture(uSourceTex, clamp(vUv + uTexelStep * 4.0, 0.001, 0.999)).rgb * 0.056;
+    sum += texture(uSourceTex, clamp(vUv + uTexelStep * 5.0, 0.001, 0.999)).rgb * 0.036;
+    fragColor = vec4(sum, 1.0);
+}
+""".trimIndent()
+
+    val SEP_BLUR_VERTEX_ES2 = """
+#version 100
+precision highp float;
+attribute vec4 aPosition;
+attribute vec2 aTexCoord;
+varying vec2 vUv;
+void main() {
+    gl_Position = aPosition;
+    vUv = aTexCoord;
+}
+""".trimIndent()
+
+    val SEP_BLUR_FRAGMENT_ES2 = """
+#version 100
+precision mediump float;
+uniform sampler2D uSourceTex;
+uniform vec2 uTexelStep;
+varying vec2 vUv;
+void main() {
+    vec3 sum = vec3(0.0);
+    sum += texture2D(uSourceTex, clamp(vUv - uTexelStep * 5.0, 0.001, 0.999)).rgb * 0.036;
+    sum += texture2D(uSourceTex, clamp(vUv - uTexelStep * 4.0, 0.001, 0.999)).rgb * 0.056;
+    sum += texture2D(uSourceTex, clamp(vUv - uTexelStep * 3.0, 0.001, 0.999)).rgb * 0.082;
+    sum += texture2D(uSourceTex, clamp(vUv - uTexelStep * 2.0, 0.001, 0.999)).rgb * 0.106;
+    sum += texture2D(uSourceTex, clamp(vUv - uTexelStep * 1.0, 0.001, 0.999)).rgb * 0.125;
+    sum += texture2D(uSourceTex, clamp(vUv, 0.001, 0.999)).rgb * 0.190;
+    sum += texture2D(uSourceTex, clamp(vUv + uTexelStep * 1.0, 0.001, 0.999)).rgb * 0.125;
+    sum += texture2D(uSourceTex, clamp(vUv + uTexelStep * 2.0, 0.001, 0.999)).rgb * 0.106;
+    sum += texture2D(uSourceTex, clamp(vUv + uTexelStep * 3.0, 0.001, 0.999)).rgb * 0.082;
+    sum += texture2D(uSourceTex, clamp(vUv + uTexelStep * 4.0, 0.001, 0.999)).rgb * 0.056;
+    sum += texture2D(uSourceTex, clamp(vUv + uTexelStep * 5.0, 0.001, 0.999)).rgb * 0.036;
+    gl_FragColor = vec4(sum, 1.0);
 }
 """.trimIndent()
 }

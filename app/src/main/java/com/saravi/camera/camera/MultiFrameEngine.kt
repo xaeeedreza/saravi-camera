@@ -65,6 +65,8 @@ object MultiFrameEngine {
         focusDistance: Float = 0.35f,
         focusX: Float = 0.5f,
         focusY: Float = 0.44f,
+        focusRadiusX: Float = 0.22f,
+        focusRadiusY: Float = 0.26f,
         aiMask: ByteArray? = null,
         maskW: Int = 0,
         maskH: Int = 0,
@@ -153,6 +155,11 @@ object MultiFrameEngine {
             val tapCb = 128f - 0.168736f * tapR - 0.331264f * tapG + 0.5f * tapB
             val tapCr = 128f + 0.5f * tapR - 0.418688f * tapG - 0.081312f * tapB
 
+            // Precompute silky half-res 2-pass separable blurred layer matching GPU FBO viewfinder!
+            val blurLayer = if (doBokeh) buildHalfResBlurredPixels(srcSnapshot, w, h, (6 + (bokehStrength * 14f).roundToInt()).coerceIn(5, 22)) else null
+            val blurW = max(2, w / 2)
+            val blurH = max(2, h / 2)
+
             for (y in 0 until h) {
                 val yUp = max(0, y - 1) * w
                 val yMid = y * w
@@ -231,15 +238,15 @@ object MultiFrameEngine {
 
                     val nx = x.toFloat() / max(1, w - 1).toFloat()
 
-                    // AI-Matte + Selective Color-Affinity 13-Tap Golden-Angle Disc Bokeh (matches GPU shader)
-                    if (doBokeh) {
-                        val dx = (nx - focusX) / 0.22f
-                        val dy = (ny - focusY) / 0.26f
+                    // AI-Matte + Selective Color-Affinity 2-Pass Separable Blur (matches live GPU FBO 1:1!)
+                    if (doBokeh && blurLayer != null) {
+                        val dx = (nx - focusX) / max(focusRadiusX, 0.08f)
+                        val dy = (ny - focusY) / max(focusRadiusY, 0.09f)
                         val dist = sqrt(dx * dx + dy * dy)
-                        val coreZone = 1f - smoothstep(0.58f, 1.28f, dist)
+                        val coreZone = 1f - smoothstep(0.62f, 1.18f, dist)
                         val cDist = sqrt((cCb - tapCb) * (cCb - tapCb) + (cCr - tapCr) * (cCr - tapCr)) / 255f
                         val colorAffinity = 1f - smoothstep(0.05f, 0.22f, cDist * 1.5f)
-                        val tapZone = max(coreZone, colorAffinity * (1f - smoothstep(0.75f, 1.75f, dist)) * 0.85f)
+                        val tapZone = max(coreZone, colorAffinity * (1f - smoothstep(0.75f, 1.55f, dist)) * 0.85f)
                         val focusZone = if (hasMask) {
                             val mxIdx = (nx * (maskW - 1)).roundToInt().coerceIn(0, maskW - 1)
                             val maskVal = (aiMask!![myIdx + mxIdx].toInt() and 0xFF) / 255f
@@ -254,22 +261,15 @@ object MultiFrameEngine {
                             (1f - focusZone) * bokehStrength
                         }
                         if (coc > 0.02f) {
-                            val rad = 5f + coc * 24f
-                            var accR = 0f; var accG = 0f; var accB = 0f; var wSum = 0f
-                            for (tap in DISC_OFFSETS) {
-                                val tx = (x + (tap.first * rad).roundToInt()).coerceIn(0, w - 1)
-                                val ty = (y + (tap.second * rad).roundToInt()).coerceIn(0, h - 1)
-                                val tp = srcSnapshot[ty * w + tx]
-                                val tr = ((tp shr 16) and 0xFF).toFloat()
-                                val tg = ((tp shr 8) and 0xFF).toFloat()
-                                val tb = (tp and 0xFF).toFloat()
-                                val tl = (0.299f * tr + 0.587f * tg + 0.114f * tb) / 255f
-                                val hw = 1f + max(0f, tl - 0.72f) * 1.8f
-                                accR += tr * hw; accG += tg * hw; accB += tb * hw; wSum += hw
-                            }
-                            r = r * (1f - coc) + (accR / wSum) * coc
-                            g = g * (1f - coc) + (accG / wSum) * coc
-                            b = b * (1f - coc) + (accB / wSum) * coc
+                            val bx = (x / 2).coerceIn(0, blurW - 1)
+                            val by = (y / 2).coerceIn(0, blurH - 1)
+                            val bp = blurLayer[by * blurW + bx]
+                            val br = ((bp shr 16) and 0xFF).toFloat()
+                            val bg = ((bp shr 8) and 0xFF).toFloat()
+                            val bb = (bp and 0xFF).toFloat()
+                            r = r * (1f - coc) + br * coc
+                            g = g * (1f - coc) + bg * coc
+                            b = b * (1f - coc) + bb * coc
                         }
                     }
 
@@ -486,6 +486,55 @@ object MultiFrameEngine {
             lut[i] = (out * 255f).coerceIn(0f, 255f)
         }
         return lut
+    }
+
+    private fun buildHalfResBlurredPixels(src: IntArray, w: Int, h: Int, radius: Int): IntArray {
+        val bw = max(2, w / 2)
+        val bh = max(2, h / 2)
+        var cur = IntArray(bw * bh)
+        for (y in 0 until bh) {
+            val sy = min(h - 1, y * 2) * w
+            val dy = y * bw
+            for (x in 0 until bw) cur[dy + x] = src[sy + min(w - 1, x * 2)]
+        }
+        val tmp = IntArray(bw * bh)
+        val rad = radius.coerceIn(3, 24)
+        repeat(2) {
+            // Horizontal box blur using running sum (O(1) per pixel!)
+            for (y in 0 until bh) {
+                val row = y * bw
+                var sr = 0; var sg = 0; var sb = 0; val win = rad * 2 + 1
+                for (k in -rad..rad) {
+                    val p = cur[row + k.coerceIn(0, bw - 1)]
+                    sr += (p shr 16) and 0xFF; sg += (p shr 8) and 0xFF; sb += p and 0xFF
+                }
+                for (x in 0 until bw) {
+                    tmp[row + x] = (0xFF shl 24) or ((sr / win) shl 16) or ((sg / win) shl 8) or (sb / win)
+                    val pOut = cur[row + (x - rad).coerceIn(0, bw - 1)]
+                    val pIn = cur[row + (x + rad + 1).coerceIn(0, bw - 1)]
+                    sr += ((pIn shr 16) and 0xFF) - ((pOut shr 16) and 0xFF)
+                    sg += ((pIn shr 8) and 0xFF) - ((pOut shr 8) and 0xFF)
+                    sb += (pIn and 0xFF) - (pOut and 0xFF)
+                }
+            }
+            // Vertical box blur using running sum
+            for (x in 0 until bw) {
+                var sr = 0; var sg = 0; var sb = 0; val win = rad * 2 + 1
+                for (k in -rad..rad) {
+                    val p = tmp[k.coerceIn(0, bh - 1) * bw + x]
+                    sr += (p shr 16) and 0xFF; sg += (p shr 8) and 0xFF; sb += p and 0xFF
+                }
+                for (y in 0 until bh) {
+                    cur[y * bw + x] = (0xFF shl 24) or ((sr / win) shl 16) or ((sg / win) shl 8) or (sb / win)
+                    val pOut = tmp[(y - rad).coerceIn(0, bh - 1) * bw + x]
+                    val pIn = tmp[(y + rad + 1).coerceIn(0, bh - 1) * bw + x]
+                    sr += ((pIn shr 16) and 0xFF) - ((pOut shr 16) and 0xFF)
+                    sg += ((pIn shr 8) and 0xFF) - ((pOut shr 8) and 0xFF)
+                    sb += (pIn and 0xFF) - (pOut and 0xFF)
+                }
+            }
+        }
+        return cur
     }
 
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {

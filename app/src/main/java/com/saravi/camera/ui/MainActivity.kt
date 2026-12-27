@@ -721,14 +721,27 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             }
         }
 
+        binding.focusOverlay.onDragNormalized = { nx, ny ->
+            manualFocusOverride = false
+            glEngine.clearAiMask()
+            focusEngine.dragFocusSpot(nx, ny)
+            sampleTapColor(nx, ny)
+            binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
+        }
+
         binding.zoomWheel.onZoomChanged = { z -> applyZoom(z) }
 
         binding.seekFocusDist.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 val norm = progress / 100f
                 focusEngine.targetFocusDistance = norm
-                binding.tvFocusDist.text = formatFocusDistanceLabel(norm)
-                if (fromUser) {
+                // On Galaxy A07 LIMITED HAL, control exact GPU selective-focus SPOTLIGHT ZONE SIZE
+                // (never slam uncalibrated hardware LENS_FOCUS_DISTANCE into full-screen blur!).
+                val zoneRad = 0.10f + norm * 0.42f
+                focusEngine.setZoneRadius(zoneRad)
+                binding.focusOverlay.focusZoneRadiusNorm = zoneRad
+                binding.tvFocusDist.text = "ZONE ${(zoneRad * 100).roundToInt()}%"
+                if (fromUser && cameraEngine.activeSensor?.hardwareLevel == android.hardware.camera2.CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3) {
                     manualFocusOverride = true
                     pushTuning()
                 }
@@ -896,7 +909,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
         binding.btnSpeed.text = speedMode.shortLabel
         binding.btnSpeed.setTextColor(ContextCompat.getColor(this, if (speedMode != VideoSpeedMode.NORMAL_1X) R.color.saravi_amber else R.color.text_secondary))
         binding.btnDng.setTextColor(ContextCompat.getColor(this, if (captureRawDng) R.color.saravi_teal else R.color.text_secondary))
-        binding.tvFocusDist.text = formatFocusDistanceLabel(focusEngine.targetFocusDistance)
+        binding.tvFocusDist.text = "ZONE ${(focusEngine.radiusX * 100).roundToInt()}%"
     }
 
     private fun formatFocusDistanceLabel(norm: Float): String {
@@ -1345,7 +1358,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private fun showHardwareInspectorDialog() {
         val quirks = SaraviQuirks.activeProfile
         val sb = StringBuilder()
-        sb.appendLine("Saravi v3.2.0 • ${quirks.profileName}")
+        sb.appendLine("Saravi v3.3.0 • ${quirks.profileName}")
         sb.appendLine("Optics: Canon EOS R5 II + EF-S 18-55mm IS STM")
         sb.appendLine("Auto-Evolution: ${autoEvolution.statusSummary()}")
         sb.appendLine("AI Seg: ${if (segmenter.isAvailable) "ML Kit Selfie ACTIVE" else "fallback"} | Pipeline: $activeGlTag / $activeStreamMode")
@@ -1444,6 +1457,8 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                         focusDistance = focusEngine.currentFocusDistance,
                         focusX = focusEngine.currentX,
                         focusY = focusEngine.currentY,
+                        focusRadiusX = focusEngine.radiusX,
+                        focusRadiusY = focusEngine.radiusY,
                         aiMask = latestAiMask,
                         maskW = latestAiMaskW,
                         maskH = latestAiMaskH,

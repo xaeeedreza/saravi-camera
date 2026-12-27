@@ -113,6 +113,21 @@ class CinematicFocusEngine {
         currentFocusDistance += (targetFocusDistance - currentFocusDistance) * 0.14f
     }
 
+    fun setZoneRadius(normRadius: Float) {
+        radiusX = normRadius.coerceIn(0.10f, 0.52f)
+        radiusY = (radiusX * 1.15f).coerceIn(0.12f, 0.60f)
+    }
+
+    fun dragFocusSpot(normX: Float, normY: Float) {
+        lockedManualTap = true
+        val cx = normX.coerceIn(0.06f, 0.94f)
+        val cy = normY.coerceIn(0.06f, 0.94f)
+        targetX = cx
+        targetY = cy
+        currentX = cx
+        currentY = cy
+    }
+
     fun unlockAutoTracking() {
         lockedManualTap = false
     }

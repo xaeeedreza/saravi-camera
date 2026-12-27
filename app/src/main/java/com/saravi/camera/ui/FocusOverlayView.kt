@@ -50,6 +50,8 @@ class FocusOverlayView @JvmOverloads constructor(
         set(value) { field = value.coerceIn(0.10f, 0.45f); postInvalidate() }
 
     var onTapNormalized: ((Float, Float) -> Unit)? = null
+    var onDragNormalized: ((Float, Float) -> Unit)? = null
+    private var isDragging = false
 
     private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FFFFD60A")
@@ -168,15 +170,38 @@ class FocusOverlayView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP && width > 0 && height > 0) {
-            val nx = (event.x / width).coerceIn(0f, 1f)
-            val ny = (event.y / height).coerceIn(0f, 1f)
-            removeCallbacks(clearReticleRunnable)
-            tapReticle = PointF(nx, ny)
-            focusLockedBadge = "AF..."
-            onTapNormalized?.invoke(nx, ny)
-            postDelayed(clearReticleRunnable, 4200L)
-            return true
+        if (width <= 0 || height <= 0) return true
+        val nx = (event.x / width).coerceIn(0f, 1f)
+        val ny = (event.y / height).coerceIn(0f, 1f)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                isDragging = false
+                removeCallbacks(clearReticleRunnable)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (focusZoneMode != 0) {
+                    isDragging = true
+                    tapReticle = PointF(nx, ny)
+                    focusLockedBadge = if (focusZoneMode == 2) "BLUR SPOT" else "SHARP SPOT"
+                    onDragNormalized?.invoke(nx, ny)
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                removeCallbacks(clearReticleRunnable)
+                tapReticle = PointF(nx, ny)
+                if (isDragging && focusZoneMode != 0) {
+                    isDragging = false
+                    onDragNormalized?.invoke(nx, ny)
+                } else {
+                    focusLockedBadge = if (focusZoneMode == 2) "BLUR SPOT" else if (focusZoneMode == 1) "SHARP SPOT" else "AF..."
+                    onTapNormalized?.invoke(nx, ny)
+                    // Keep dashed spotlight visible permanently while BLUR BG / BLUR FG is active!
+                    if (focusZoneMode == 0) postDelayed(clearReticleRunnable, 4200L)
+                }
+                return true
+            }
         }
         return true
     }
