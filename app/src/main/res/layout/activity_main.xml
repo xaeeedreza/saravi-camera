@@ -90,11 +90,25 @@
             android:layout_height="36dp"
             android:background="@drawable/bg_pill_glass"
             android:gravity="center"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
             android:text="STYLES"
             android:textColor="@color/text_primary"
-            android:textSize="11sp"
+            android:textSize="10sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnBridge"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_pill_glass"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="PC"
+            android:textColor="@color/text_secondary"
+            android:textSize="10sp"
             android:textStyle="bold" />
 
         <TextView

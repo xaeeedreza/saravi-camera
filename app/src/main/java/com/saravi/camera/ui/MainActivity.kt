@@ -29,6 +29,7 @@ import com.saravi.camera.databinding.ActivityMainBinding
 import com.saravi.camera.graphics.ActionStabilizer
 import com.saravi.camera.graphics.CinematicFocusEngine
 import com.saravi.camera.graphics.SaraviGlEngine
+import com.saravi.camera.media.SaraviBridgeServer
 import com.saravi.camera.media.SaraviMediaStore
 import com.saravi.camera.media.SaraviVideoRecorder
 import java.util.concurrent.Executors
@@ -49,6 +50,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
     private val focusEngine = CinematicFocusEngine()
     private lateinit var actionStabilizer: ActionStabilizer
     private lateinit var videoRecorder: SaraviVideoRecorder
+    private lateinit var bridgeServer: SaraviBridgeServer
     private val processingExecutor = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
 
@@ -135,6 +137,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         cameraEngine = SaraviCameraEngine(this).also { it.listener = this }
         actionStabilizer = ActionStabilizer(this)
         videoRecorder = SaraviVideoRecorder(this)
+        bridgeServer = SaraviBridgeServer(cameraEngine.yuvRingBuffer, port = 8765)
 
         setupUiControls()
         setupViewfinderSurface()
@@ -164,6 +167,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
 
     override fun onDestroy() {
         super.onDestroy()
+        bridgeServer.stop()
         cameraEngine.shutdown()
         glEngine.release()
         processingExecutor.shutdown()
@@ -240,6 +244,21 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         }
 
         binding.btnProbe.setOnClickListener { showHardwareInspectorDialog() }
+
+        binding.btnBridge.setOnClickListener {
+            if (bridgeServer.isRunning) {
+                bridgeServer.stop()
+                cameraEngine.bridgeStreamingEnabled = false
+                binding.btnBridge.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                Toast.makeText(this, "PC Bridge OFF", Toast.LENGTH_SHORT).show()
+            } else {
+                cameraEngine.bridgeStreamingEnabled = true
+                bridgeServer.start()
+                binding.btnBridge.setTextColor(ContextCompat.getColor(this, R.color.saravi_teal))
+                openActiveCamera()
+                Toast.makeText(this, "PC Bridge ON: :8765/stream", Toast.LENGTH_LONG).show()
+            }
+        }
 
         binding.btnFlipCamera.setOnClickListener {
             if (isRecording) return@setOnClickListener

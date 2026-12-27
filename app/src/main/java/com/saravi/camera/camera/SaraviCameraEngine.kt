@@ -54,6 +54,8 @@ class SaraviCameraEngine(context: Context) {
     val lensCoordinator = LensCoordinator(discoveredSensors)
 
     var listener: Listener? = null
+    @Volatile
+    var bridgeStreamingEnabled: Boolean = false
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -278,8 +280,9 @@ class SaraviCameraEngine(context: Context) {
                     }
                     val builder = device.createCaptureRequest(template).apply {
                         addTarget(previewSurf)
-                        // Stream live YUV frames into Saravi's ring buffer during Photo/Night/Portrait
-                        if (currentTuning.mode == CaptureMode.PHOTO ||
+                        // Stream live YUV frames into Saravi's ring buffer during Photo/Night/Portrait or PC Bridge
+                        if (bridgeStreamingEnabled ||
+                            currentTuning.mode == CaptureMode.PHOTO ||
                             currentTuning.mode == CaptureMode.NIGHT ||
                             currentTuning.mode == CaptureMode.PORTRAIT
                         ) {
