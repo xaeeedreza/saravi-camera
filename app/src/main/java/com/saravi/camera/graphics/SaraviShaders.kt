@@ -13,45 +13,46 @@ package com.saravi.camera.graphics
 object SaraviShaders {
 
     const val VERTEX_SHADER_ES3 = """#version 300 es
-        precision highp float;
+precision highp float;
 
-        in vec4 aPosition;
-        in vec2 aTexCoord;
+in vec4 aPosition;
+in vec2 aTexCoord;
 
-        uniform mat4 uStMatrix;
-        uniform vec2 uAspectScale;
-        uniform float uShaderZoom;
-        uniform vec2 uStabOffset;
-        uniform float uActionCrop;
-        uniform float uMirrorX;
-        uniform float uFlipY;
+uniform mat4 uStMatrix;
+uniform vec2 uAspectScale;
+uniform float uShaderZoom;
+uniform vec2 uStabOffset;
+uniform float uActionCrop;
+uniform float uMirrorX;
+uniform float uFlipY;
 
-        out vec2 vTexCoord;
-        out vec2 vViewUv;
+out vec2 vTexCoord;
+out vec2 vViewUv;
 
-        void main() {
-            gl_Position = aPosition;
-            vec2 baseUv = aTexCoord;
-            if (uMirrorX > 0.5) {
-                baseUv.x = 1.0 - baseUv.x;
-            }
-            if (uFlipY > 0.5) {
-                baseUv.y = 1.0 - baseUv.y;
-            }
-            vViewUv = aTexCoord;
+void main() {
+    gl_Position = aPosition;
+    vec2 baseUv = aTexCoord;
+    if (uMirrorX > 0.5) {
+        baseUv.x = 1.0 - baseUv.x;
+    }
+    if (uFlipY > 0.5) {
+        baseUv.y = 1.0 - baseUv.y;
+    }
+    vViewUv = aTexCoord;
 
-            float totalScale = max(1.0, uShaderZoom) * max(1.0, uActionCrop);
-            vec2 centered = ((baseUv - 0.5) * uAspectScale) / totalScale + 0.5 + uStabOffset;
-            centered = clamp(centered, 0.001, 0.999);
+    float totalScale = max(1.0, uShaderZoom) * max(1.0, uActionCrop);
+    vec2 centered = ((baseUv - 0.5) * uAspectScale) / totalScale + 0.5 + uStabOffset;
+    centered = clamp(centered, 0.001, 0.999);
 
-            vec4 mapped = uStMatrix * vec4(centered, 0.0, 1.0);
-            vTexCoord = mapped.xy;
-        }
-    """
+    vec4 mapped = uStMatrix * vec4(centered, 0.0, 1.0);
+    vTexCoord = mapped.xy;
+}
+"""
 
-    const val FRAGMENT_SHADER_ES3 = """#version 300 es
-        #extension GL_OES_EGL_image_external_essl3 : require
-        precision mediump float;
+    val FRAGMENT_SHADER_ES3 = """
+#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
 
         uniform samplerExternalOES uCameraTex;
         uniform sampler2D uMaskTex;
@@ -303,48 +304,49 @@ object SaraviShaders {
 
             fragColor = vec4(color, 1.0);
         }
-    """
+    """.trimIndent()
 
     const val VERTEX_SHADER_ES2 = """#version 100
-        precision highp float;
+precision highp float;
 
-        attribute vec4 aPosition;
-        attribute vec2 aTexCoord;
+attribute vec4 aPosition;
+attribute vec2 aTexCoord;
 
-        uniform mat4 uStMatrix;
-        uniform vec2 uAspectScale;
-        uniform float uShaderZoom;
-        uniform vec2 uStabOffset;
-        uniform float uActionCrop;
-        uniform float uMirrorX;
-        uniform float uFlipY;
+uniform mat4 uStMatrix;
+uniform vec2 uAspectScale;
+uniform float uShaderZoom;
+uniform vec2 uStabOffset;
+uniform float uActionCrop;
+uniform float uMirrorX;
+uniform float uFlipY;
 
-        varying vec2 vTexCoord;
-        varying vec2 vViewUv;
+varying vec2 vTexCoord;
+varying vec2 vViewUv;
 
-        void main() {
-            gl_Position = aPosition;
-            vec2 baseUv = aTexCoord;
-            if (uMirrorX > 0.5) {
-                baseUv.x = 1.0 - baseUv.x;
-            }
-            if (uFlipY > 0.5) {
-                baseUv.y = 1.0 - baseUv.y;
-            }
-            vViewUv = aTexCoord;
+void main() {
+    gl_Position = aPosition;
+    vec2 baseUv = aTexCoord;
+    if (uMirrorX > 0.5) {
+        baseUv.x = 1.0 - baseUv.x;
+    }
+    if (uFlipY > 0.5) {
+        baseUv.y = 1.0 - baseUv.y;
+    }
+    vViewUv = aTexCoord;
 
-            float totalScale = max(1.0, uShaderZoom) * max(1.0, uActionCrop);
-            vec2 centered = ((baseUv - 0.5) * uAspectScale) / totalScale + 0.5 + uStabOffset;
-            centered = clamp(centered, 0.001, 0.999);
+    float totalScale = max(1.0, uShaderZoom) * max(1.0, uActionCrop);
+    vec2 centered = ((baseUv - 0.5) * uAspectScale) / totalScale + 0.5 + uStabOffset;
+    centered = clamp(centered, 0.001, 0.999);
 
-            vec4 mapped = uStMatrix * vec4(centered, 0.0, 1.0);
-            vTexCoord = mapped.xy;
-        }
-    """
+    vec4 mapped = uStMatrix * vec4(centered, 0.0, 1.0);
+    vTexCoord = mapped.xy;
+}
+"""
 
-    const val FRAGMENT_SHADER_ES2 = """#version 100
-        #extension GL_OES_EGL_image_external : require
-        precision mediump float;
+    val FRAGMENT_SHADER_ES2 = """
+#version 100
+#extension GL_OES_EGL_image_external : require
+precision mediump float;
 
         uniform samplerExternalOES uCameraTex;
         uniform sampler2D uMaskTex;
@@ -507,5 +509,39 @@ object SaraviShaders {
 
             gl_FragColor = vec4(color, 1.0);
         }
-    """
+    """.trimIndent()
+
+    val PASSTHROUGH_VERTEX_ES2 = """
+#version 100
+precision highp float;
+attribute vec4 aPosition;
+attribute vec2 aTexCoord;
+uniform mat4 uStMatrix;
+uniform vec2 uAspectScale;
+uniform float uShaderZoom;
+uniform float uMirrorX;
+uniform float uFlipY;
+varying vec2 vTexCoord;
+void main() {
+    gl_Position = aPosition;
+    vec2 baseUv = aTexCoord;
+    if (uMirrorX > 0.5) { baseUv.x = 1.0 - baseUv.x; }
+    if (uFlipY > 0.5) { baseUv.y = 1.0 - baseUv.y; }
+    vec2 centered = ((baseUv - 0.5) * uAspectScale) / max(1.0, uShaderZoom) + 0.5;
+    centered = clamp(centered, 0.001, 0.999);
+    vec4 mapped = uStMatrix * vec4(centered, 0.0, 1.0);
+    vTexCoord = mapped.xy;
+}
+""".trimIndent()
+
+    val PASSTHROUGH_FRAGMENT_ES2 = """
+#version 100
+#extension GL_OES_EGL_image_external : require
+precision mediump float;
+uniform samplerExternalOES uCameraTex;
+varying vec2 vTexCoord;
+void main() {
+    gl_FragColor = vec4(texture2D(uCameraTex, vTexCoord).rgb, 1.0);
+}
+""".trimIndent()
 }

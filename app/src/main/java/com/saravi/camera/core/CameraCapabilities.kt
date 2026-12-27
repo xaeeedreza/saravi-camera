@@ -93,6 +93,7 @@ data class CameraSensorProfile(
     val bestYuvBurstSize: Size,
     val bestPreviewSize: Size,
     val bestVideoSize: Size,
+    val bestDirectVideoSize: Size = bestVideoSize,
     val maxHardwareZoom: Float,
     val supportsZoomRatioApi: Boolean,
     val supportsRaw: Boolean,

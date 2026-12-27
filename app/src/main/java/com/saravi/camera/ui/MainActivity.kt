@@ -111,6 +111,8 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private var currentEvIndex = 0
     private var manualIso: Int? = null
     private var manualExposureNs: Long? = null
+    private var computationalIsoGain = 0.0f
+    private var computationalLongExpFrames = 1
     private var currentStylePreset = StylePreset.STANDARD
     private var styleTone = 0.0f
     private var styleColor = 0.0f
@@ -155,13 +157,17 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             val effectiveMirror = isFrontFacing xor mirrorEnabled
             val opticalTime = ((System.currentTimeMillis() - startTimeMs) % 60_000L) / 1000f
 
+            val effLowLightGain = maxOf(
+                lightSensorEngine.lowLightGain,
+                if (currentMode == CaptureMode.PRO) computationalIsoGain else 0f
+            )
             glEngine.timeLapseFactor = speedMode.factor
             glEngine.renderState = SaraviGlEngine.RenderState(
                 aspectScaleX = ax,
                 aspectScaleY = ay,
                 shaderZoom = split?.shaderZoom ?: 1.0f,
                 denoiseStrength = denoiseStrength,
-                lowLightGain = lightSensorEngine.lowLightGain,
+                lowLightGain = effLowLightGain,
                 opticalTime = opticalTime,
                 stabOffsetX = if (actionModeEnabled) actionStabilizer.offsetX else 0f,
                 stabOffsetY = if (actionModeEnabled) actionStabilizer.offsetY else 0f,
@@ -556,14 +562,18 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
         }
 
         binding.btnDng.setOnClickListener {
-            val canRaw = cameraEngine.activeSensor?.supportsRaw == true
-            if (!canRaw) {
-                Toast.makeText(this, "RAW DNG unsupported on this lens", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
+            val sensor = cameraEngine.activeSensor
             captureRawDng = !captureRawDng
             updateOpticalToggleVisuals()
-            requestOpenCamera(delayMs = 40L)
+            val modeLabel = if (sensor?.supportsRaw == true) "Sensor Bayer" else "LinearRaw 16-bit DNG 1.4"
+            Toast.makeText(
+                this,
+                if (captureRawDng) "RAW DNG ON ($modeLabel)" else "RAW DNG OFF",
+                Toast.LENGTH_SHORT
+            ).show()
+            if (sensor?.supportsRaw == true) {
+                requestOpenCamera(delayMs = 40L)
+            }
         }
 
         // Immediate Tap-to-Blur popup actions
@@ -707,15 +717,29 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
 
         binding.seekManualIso.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val r = cameraEngine.activeSensor?.isoRange ?: return
-                if (progress == 0) {
-                    manualIso = null
-                    binding.tvManualIso.text = "ISO A"
+                val sensor = cameraEngine.activeSensor
+                val r = sensor?.isoRange
+                if (sensor?.supportsManualSensor == true && r != null) {
+                    computationalIsoGain = 0f
+                    if (progress == 0) {
+                        manualIso = null
+                        binding.tvManualIso.text = "ISO A"
+                    } else {
+                        manualIso = (r.lower + (progress / 100f) * (r.upper - r.lower)).roundToInt()
+                        binding.tvManualIso.text = "I:$manualIso"
+                    }
+                    if (fromUser) pushTuning()
                 } else {
-                    manualIso = (r.lower + (progress / 100f) * (r.upper - r.lower)).roundToInt()
-                    binding.tvManualIso.text = "I:$manualIso"
+                    manualIso = null
+                    if (progress == 0) {
+                        computationalIsoGain = 0f
+                        binding.tvManualIso.text = "ISO A"
+                    } else {
+                        computationalIsoGain = (progress / 100f) * 0.72f
+                        val cIso = (400 + (progress / 100f) * 6000f).roundToInt()
+                        binding.tvManualIso.text = "C:$cIso"
+                    }
                 }
-                if (fromUser) pushTuning()
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
@@ -723,16 +747,41 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
 
         binding.seekManualShutter.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (progress == 50) {
-                    manualExposureNs = null
-                    binding.tvManualShutter.text = "S:AUTO"
+                val sensor = cameraEngine.activeSensor
+                if (sensor?.supportsManualSensor == true) {
+                    computationalLongExpFrames = 1
+                    if (progress == 50) {
+                        manualExposureNs = null
+                        binding.tvManualShutter.text = "S:AUTO"
+                    } else {
+                        val frac = 1.0 / (4.0 * 500.0.pow((100 - progress) / 100.0))
+                        manualExposureNs = (frac * 1_000_000_000.0).toLong().coerceAtLeast(100_000L)
+                        binding.tvManualShutter.text = "1/${(1.0 / frac).roundToInt()}"
+                    }
+                    if (fromUser) pushTuning()
                 } else {
-                    // Map 0..100 -> 1/2000s .. 1/4s logarithmically
-                    val frac = 1.0 / (4.0 * 500.0.pow((100 - progress) / 100.0))
-                    manualExposureNs = (frac * 1_000_000_000.0).toLong().coerceAtLeast(100_000L)
-                    binding.tvManualShutter.text = "1/${(1.0 / frac).roundToInt()}"
+                    manualExposureNs = null
+                    when {
+                        progress == 50 -> {
+                            computationalLongExpFrames = 1
+                            binding.tvManualShutter.text = "S:AUTO"
+                        }
+                        progress > 50 -> {
+                            computationalLongExpFrames = 2 + ((progress - 50) / 16).coerceIn(0, 3)
+                            val sec = 0.5f + ((progress - 50) / 50f) * 1.5f
+                            binding.tvManualShutter.text = String.format("S:%.1fs", sec)
+                        }
+                        else -> {
+                            computationalLongExpFrames = 1
+                            val fast = 60 + ((50 - progress) * 38)
+                            binding.tvManualShutter.text = "1/$fast"
+                            sensor?.aeCompRange?.let { rng ->
+                                currentEvIndex = (-((50 - progress) / 50f) * 2f).roundToInt().coerceIn(rng.lower, rng.upper)
+                                if (fromUser) pushTuning()
+                            }
+                        }
+                    }
                 }
-                if (fromUser) pushTuning()
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
@@ -877,7 +926,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
         binding.apertureBar.visibility = if (showBokeh) View.VISIBLE else View.GONE
         binding.focusBar.visibility = if (focusEngine.focusPlaneMode != FocusPlaneMode.AUTO_SUBJECT) View.VISIBLE else View.GONE
         binding.proBar.visibility = if (currentMode == CaptureMode.PRO) View.VISIBLE else View.GONE
-        binding.proManualRow.visibility = if (currentMode == CaptureMode.PRO && cameraEngine.activeSensor?.supportsManualSensor == true) View.VISIBLE else View.GONE
+        binding.proManualRow.visibility = if (currentMode == CaptureMode.PRO) View.VISIBLE else View.GONE
     }
 
     private fun rebuildStylePresets() {
@@ -1040,12 +1089,16 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             try {
                 playShutterFeedback()
                 val jpegOrientation = sensor.sensorOrientation % 360
-                if (currentMode == CaptureMode.NIGHT || hdrEnabled) {
+                if (currentMode == CaptureMode.NIGHT || hdrEnabled || (currentMode == CaptureMode.PRO && computationalLongExpFrames > 1)) {
                     val onBurst: (List<RawYuvFrame>) -> Unit = { frames ->
                         processingExecutor.execute {
                             try {
                                 val styleParams = MultiFrameEngine.StyleParams(styleTone, styleColor, styleWarmth, currentStylePreset.isLogFlat, currentStylePreset.isMonochrome)
                                 val effMirror = (sensor.isFrontFacing && SaraviQuirks.activeProfile.mirrorSelfieOutputByDefault) xor mirrorEnabled
+                                val effLl = maxOf(
+                                    if (currentMode == CaptureMode.NIGHT) maxOf(0.55f, lightSensorEngine.lowLightGain) else lightSensorEngine.lowLightGain,
+                                    if (currentMode == CaptureMode.PRO) computationalIsoGain else 0f
+                                )
                                 val bmp = MultiFrameEngine.fuseToBitmap(
                                     frames = frames,
                                     shaderZoom = split.shaderZoom,
@@ -1053,15 +1106,24 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                                     rotationDegrees = if (sensor.isFrontFacing) (360 - sensor.sensorOrientation) % 360 else sensor.sensorOrientation,
                                     mirrorHorizontal = effMirror,
                                     flipVertical = flipVerticalEnabled,
-                                    lowLightGain = if (currentMode == CaptureMode.NIGHT) maxOf(0.55f, lightSensorEngine.lowLightGain) else lightSensorEngine.lowLightGain,
-                                    isNightBoost = currentMode == CaptureMode.NIGHT,
+                                    lowLightGain = effLl,
+                                    isNightBoost = currentMode == CaptureMode.NIGHT || computationalLongExpFrames > 1,
                                     targetLongEdge = SaraviQuirks.activeProfile.target2KLongEdge
                                 )
-                                val tag = if (hdrEnabled) "SARAVI_2K_HDR" else "SARAVI_2K_NIGHT"
+                                val tag = if (hdrEnabled) "SARAVI_2K_HDR" else if (computationalLongExpFrames > 1) "SARAVI_2K_LONG" else "SARAVI_2K_NIGHT"
                                 SaraviMediaStore.saveBitmapJpeg(this, bmp, tag)
+                                var savedDng = false
+                                if (captureRawDng && !sensor.supportsRaw) {
+                                    savedDng = SaraviMediaStore.saveLinearDngBitmap(
+                                        this, bmp, "Saravi Optics", "${Build.MANUFACTURER} ${Build.MODEL}",
+                                        if (sensor.isFrontFacing) "SARAVI_S_DNG16" else "SARAVI_R_DNG16"
+                                    ) != null
+                                }
                                 bmp.recycle()
                                 refreshGalleryThumbnail()
-                                runOnUiThread { Toast.makeText(this, getString(R.string.saved_media), Toast.LENGTH_SHORT).show() }
+                                runOnUiThread {
+                                    Toast.makeText(this, getString(if (savedDng) R.string.dng_saved else R.string.saved_media), Toast.LENGTH_SHORT).show()
+                                }
                             } catch (t: Throwable) {
                                 runOnUiThread { Toast.makeText(this, "Save failed: ${t.message}", Toast.LENGTH_SHORT).show() }
                             } finally {
@@ -1113,7 +1175,16 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             }
             try { actionSound.play(MediaActionSound.START_VIDEO_RECORDING) } catch (_: Throwable) {}
             focusEngine.startRecording()
-            val started = videoRecorder.start(targetFps = fpsMode.fps)
+            val directSensor = cameraEngine.activeSensor
+            val started = if (useDirectBypass) {
+                videoRecorder.start(
+                    targetFps = fpsMode.fps,
+                    forcedSize = directSensor?.bestDirectVideoSize,
+                    rotationHint = directSensor?.sensorOrientation ?: 90
+                )
+            } else {
+                videoRecorder.start(targetFps = fpsMode.fps, forcedSize = null, rotationHint = 0)
+            }
             if (started != null) {
                 val (surf, profile) = started
                 if (useDirectBypass) {
@@ -1228,9 +1299,10 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private fun showHardwareInspectorDialog() {
         val quirks = SaraviQuirks.activeProfile
         val sb = StringBuilder()
-        sb.appendLine("Saravi v3.0.0 • ${quirks.profileName}")
+        sb.appendLine("Saravi v3.1.0 • ${quirks.profileName}")
         sb.appendLine("Optics: Canon EOS R5 II + EF-S 18-55mm IS STM")
         sb.appendLine("AI Seg: ${if (segmenter.isAvailable) "ML Kit Selfie ACTIVE" else "fallback"} | Pipeline: $activeGlTag / $activeStreamMode")
+        sb.appendLine("GL Diag: ${glEngine.lastInitDiagnostic}")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
         sb.appendLine("Safe HW ISP Zoom Cap: ${quirks.maxSafeHardwareZoom}x (GPU up to ${quirks.defaultMaxVirtualZoom}x)")
         sb.appendLine("Ambient Light: ${lightSensorEngine.statusSummary()}")
@@ -1240,9 +1312,10 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
         sb.appendLine("--- Discovered Sensors & OEM Extensions ---")
         cameraEngine.discoveredSensors.forEach { s ->
             val ext = if (s.supportedExtensions.isEmpty()) "none" else s.supportedExtensions.joinToString(",")
+            val rawDesc = if (s.supportsRaw) "HW Bayer" else "LinearRaw 16-bit DNG 1.4"
             sb.appendLine("ID ${s.cameraId} [${s.role}] • ${s.hardwareLevelName}")
-            sb.appendLine("  Max MP: ${String.format("%.1f", s.maxMegapixels)} | RAW:${s.supportsRaw} Manual:${s.supportsManualSensor}")
-            sb.appendLine("  60fps: ${s.fps60Range ?: "paced"} | MinFocus: ${s.minFocusDistance}")
+            sb.appendLine("  Max MP: ${String.format("%.1f", s.maxMegapixels)} | RAW: $rawDesc | Manual:${s.supportsManualSensor}")
+            sb.appendLine("  DirectVid: ${s.bestDirectVideoSize.width}x${s.bestDirectVideoSize.height} | 60fps: ${s.fps60Range ?: "paced"} | MinFocus: ${s.minFocusDistance}")
             sb.appendLine("  OEM Ext: $ext")
         }
         AlertDialog.Builder(this).setTitle(R.string.inspector_title).setMessage(sb.toString()).setPositiveButton("OK", null).show()
@@ -1291,16 +1364,22 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
         val split = cameraEngine.lensCoordinator.splitZoom(sensor, currentUiZoom)
         val rawDirect = useHighResRaw50Mp && sensor.highResJpegSize != null &&
             currentMode == CaptureMode.PHOTO && split.shaderZoom <= 1.05f &&
-            !mirrorEnabled && !flipVerticalEnabled
+            !mirrorEnabled && !flipVerticalEnabled &&
+            !(captureRawDng && !sensor.supportsRaw)
         val wantsBokeh = currentMode == CaptureMode.PORTRAIT ||
             currentMode == CaptureMode.CINEMATIC ||
             focusEngine.focusPlaneMode != FocusPlaneMode.AUTO_SUBJECT
         val bokeh = if (wantsBokeh && focusEngine.apertureF < 15.5f) focusEngine.bokehStrength else 0f
         val styleParams = MultiFrameEngine.StyleParams(styleTone, styleColor, styleWarmth, currentStylePreset.isLogFlat, currentStylePreset.isMonochrome)
         val effMirror = (sensor.isFrontFacing && SaraviQuirks.activeProfile.mirrorSelfieOutputByDefault) xor mirrorEnabled
+        val effLowLight = maxOf(
+            lightSensorEngine.lowLightGain,
+            if (currentMode == CaptureMode.PRO) computationalIsoGain else 0f
+        )
 
         processingExecutor.execute {
             try {
+                var savedLinearDng = false
                 if (rawDirect) {
                     SaraviMediaStore.saveRawJpegBytes(this, bytes, prefix = if (sensor.isFrontFacing) "SARAVI_SELFIE_HI" else "SARAVI_REAR_50MP")
                 } else {
@@ -1312,7 +1391,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                         style = styleParams,
                         mirrorHorizontal = effMirror,
                         flipVertical = flipVerticalEnabled,
-                        lowLightGain = lightSensorEngine.lowLightGain,
+                        lowLightGain = effLowLight,
                         bokehStrength = if (durabilityGuard.isThermalThrottled) bokeh * 0.5f else bokeh,
                         focusPlaneMode = focusEngine.focusPlaneMode,
                         focusDistance = focusEngine.currentFocusDistance,
@@ -1326,11 +1405,19 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                         tapColorB = tapColorB
                     )
                     SaraviMediaStore.saveBitmapJpeg(this, bmp, prefix = if (sensor.isFrontFacing) "SARAVI_2K_SELFIE" else "SARAVI_2K_REAR")
+                    if (captureRawDng && !sensor.supportsRaw) {
+                        savedLinearDng = SaraviMediaStore.saveLinearDngBitmap(
+                            this, bmp, "Saravi Optics", "${Build.MANUFACTURER} ${Build.MODEL}",
+                            if (sensor.isFrontFacing) "SARAVI_S_DNG16" else "SARAVI_R_DNG16"
+                        ) != null
+                    }
                     bmp.recycle()
                 }
                 refreshGalleryThumbnail()
                 runOnUiThread {
-                    if (burstRemaining <= 0) Toast.makeText(this, getString(R.string.saved_media), Toast.LENGTH_SHORT).show()
+                    if (burstRemaining <= 0) {
+                        Toast.makeText(this, getString(if (savedLinearDng) R.string.dng_saved else R.string.saved_media), Toast.LENGTH_SHORT).show()
+                    }
                 }
             } catch (t: Throwable) {
                 try {

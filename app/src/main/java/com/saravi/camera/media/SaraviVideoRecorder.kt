@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.*
 import android.net.Uri
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import com.saravi.camera.core.SaraviQuirks
 import com.saravi.camera.graphics.CinematicFocusEngine
@@ -86,11 +87,11 @@ class SaraviVideoRecorder(private val context: Context) {
                     if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
                     val vCaps = try { info.getCapabilitiesForType(mime).videoCapabilities } catch (_: Throwable) { null } ?: continue
                     for ((w, h, br) in candidates) {
+                        // Match exact orientation so MediaTek AVC never receives unsupported portrait 1440x2560
                         val sizeOk = try {
-                            vCaps.areSizeAndRateSupported(w, h, fps.toDouble()) ||
-                                vCaps.areSizeAndRateSupported(h, w, fps.toDouble())
+                            vCaps.areSizeAndRateSupported(w, h, fps.toDouble())
                         } catch (_: Throwable) {
-                            vCaps.isSizeSupported(w, h) || vCaps.isSizeSupported(h, w)
+                            vCaps.isSizeSupported(w, h)
                         }
                         if (sizeOk) {
                             return EncoderProfile(w, h, br, fps, mime)
@@ -105,6 +106,7 @@ class SaraviVideoRecorder(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun start(
         targetFps: Int = SaraviQuirks.activeProfile.targetVideoFps,
+        forcedSize: Size? = null,
         rotationHint: Int = 0
     ): Pair<Surface, EncoderProfile>? {
         if (isRecording.get()) {
@@ -113,29 +115,59 @@ class SaraviVideoRecorder(private val context: Context) {
             if (s != null && p != null) return s to p
         }
 
-        val profile = selectBestEncoderProfile(targetFps = targetFps)
-        activeProfile = profile
-        activeCodecMime = profile.mime
-        activeBitrateBps = profile.bitrateBps
+        val candidates = if (forcedSize != null) {
+            listOf(
+                EncoderProfile(forcedSize.width, forcedSize.height, 24_000_000, minOf(targetFps, 30), MediaFormat.MIMETYPE_VIDEO_AVC),
+                EncoderProfile(1280, 720, 14_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC),
+                EncoderProfile(720, 480, 8_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
+            ).distinctBy { "${it.width}x${it.height}@${it.fps}:${it.mime}" }
+        } else {
+            val best = selectBestEncoderProfile(targetFps = targetFps)
+            listOf(
+                best,
+                EncoderProfile(1080, 1920, 28_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC),
+                EncoderProfile(720, 1280, 16_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
+            ).distinctBy { "${it.width}x${it.height}@${it.fps}:${it.mime}" }
+        }
 
         val tempDir = File(context.cacheDir, "recordings").also { it.mkdirs() }
         val file = File(tempDir, "SARAVI_${System.currentTimeMillis()}.mp4")
         outputFile = file
 
-        return try {
-            val videoFormat = MediaFormat.createVideoFormat(profile.mime, profile.width, profile.height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, profile.bitrateBps)
-                setInteger(MediaFormat.KEY_FRAME_RATE, profile.fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        var chosenProfile: EncoderProfile? = null
+        var vc: MediaCodec? = null
+        var surf: Surface? = null
+        for (cand in candidates) {
+            var attemptCodec: MediaCodec? = null
+            try {
+                val videoFormat = MediaFormat.createVideoFormat(cand.mime, cand.width, cand.height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, cand.bitrateBps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, cand.fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                }
+                attemptCodec = MediaCodec.createEncoderByType(cand.mime)
+                attemptCodec.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val attemptSurf = attemptCodec.createInputSurface()
+                attemptCodec.start()
+                vc = attemptCodec
+                surf = attemptSurf
+                chosenProfile = cand
+                break
+            } catch (t: Throwable) {
+                Log.w(TAG, "Encoder candidate ${cand.width}x${cand.height}@${cand.fps} (${cand.mime}) rejected: ${t.message}")
+                try { attemptCodec?.release() } catch (_: Throwable) {}
             }
-            val vc = MediaCodec.createEncoderByType(profile.mime)
-            vc.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val surf = vc.createInputSurface()
-            vc.start()
-            videoCodec = vc
-            inputSurface = surf
+        }
+        val profile = chosenProfile ?: return null
+        val encoderSurf = surf ?: return null
+        videoCodec = vc
+        inputSurface = encoderSurf
+        activeProfile = profile
+        activeCodecMime = profile.mime
+        activeBitrateBps = profile.bitrateBps
 
+        return try {
             hasAudioTrack = false
             try {
                 val sampleRate = 48000
@@ -170,8 +202,14 @@ class SaraviVideoRecorder(private val context: Context) {
                 hasAudioTrack = false
             }
 
+            val normRot = when (((rotationHint % 360) + 360) % 360) {
+                90 -> 90
+                180 -> 180
+                270 -> 270
+                else -> 0
+            }
             muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
-                setOrientationHint(rotationHint)
+                setOrientationHint(normRot)
             }
             videoTrackIndex = -1
             audioTrackIndex = -1
@@ -183,7 +221,7 @@ class SaraviVideoRecorder(private val context: Context) {
                 audioThread = Thread(::feedAudioLoop, "SaraviAudioFeed").also { it.start() }
             }
             drainThread = Thread(::drainEncodersLoop, "SaraviMuxerDrain").also { it.start() }
-            surf to profile
+            encoderSurf to profile
         } catch (t: Throwable) {
             Log.e(TAG, "Recorder start failed: ${t.message}", t)
             cleanupInternal()
@@ -328,7 +366,7 @@ class SaraviVideoRecorder(private val context: Context) {
     ): String {
         val obj = JSONObject().apply {
             put("app", "Saravi")
-            put("version", "3.0.0")
+            put("version", "3.1.0")
             put("optics", "Canon EOS R5 II + EF-S 18-55mm IS STM")
             put("resolution", "${activeProfile?.width}x${activeProfile?.height}")
             put("fps", activeProfile?.fps ?: 30)

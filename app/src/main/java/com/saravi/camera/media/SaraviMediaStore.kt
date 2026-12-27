@@ -160,6 +160,53 @@ object SaraviMediaStore {
         }
     }
 
+    fun saveLinearDngBitmap(
+        context: Context,
+        bitmap: Bitmap,
+        make: String,
+        model: String,
+        prefix: String = "SARAVI_DNG16"
+    ): Uri? {
+        val fileName = "${prefix}_${System.currentTimeMillis()}.dng"
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            val ok = try {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    SaraviDngWriter.writeLinearDng16(bitmap, make, model, out)
+                    true
+                } ?: false
+            } catch (_: Throwable) { false }
+            if (!ok) {
+                try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+                return null
+            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            context.contentResolver.update(uri, values, null, null)
+            uri
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), ALBUM_FOLDER)
+            dir.mkdirs()
+            val target = File(dir, fileName)
+            val tmp = File(dir, "$fileName.tmp")
+            try {
+                FileOutputStream(tmp).use { out ->
+                    SaraviDngWriter.writeLinearDng16(bitmap, make, model, out)
+                    out.fd.sync()
+                }
+                if (!tmp.renameTo(target)) { tmp.copyTo(target, overwrite = true); tmp.delete() }
+                Uri.fromFile(target)
+            } catch (_: Throwable) { tmp.delete(); null }
+        }
+    }
+
     fun saveVideo(context: Context, tempMp4: File, sidecarJson: String?): Uri? {
         val baseName = "SARAVI_${System.currentTimeMillis()}"
         val fileName = "$baseName.mp4"

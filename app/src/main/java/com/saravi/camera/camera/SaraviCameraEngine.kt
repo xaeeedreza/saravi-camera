@@ -10,6 +10,7 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -138,6 +139,8 @@ class SaraviCameraEngine(context: Context) {
 
                 val bestPreview = pickPreferredPreviewSize(previewSizes)
                 val bestVideo = pickPreferredPreviewSize(previewSizes)
+                val recSizes = configMap.getOutputSizes(MediaRecorder::class.java).orEmpty()
+                val bestDirectVideo = pickPreferredDirectVideoSize(recSizes, bestPreview)
 
                 val maxDigitalZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f
                 val zoomRatioRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -194,6 +197,7 @@ class SaraviCameraEngine(context: Context) {
                         bestYuvBurstSize = bestYuv,
                         bestPreviewSize = bestPreview,
                         bestVideoSize = bestVideo,
+                        bestDirectVideoSize = bestDirectVideo,
                         maxHardwareZoom = maxHwZoom,
                         supportsZoomRatioApi = zoomRatioRange != null,
                         supportsRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW),
@@ -368,11 +372,15 @@ class SaraviCameraEngine(context: Context) {
     fun attachDirectVideoSurface(videoSurface: Surface?) {
         val gen = openGeneration
         bgHandler.post {
+            // Release old session first so LIMITED/MediaTek HAL cleanly switches stream configs!
+            try { captureSession?.stopRepeating() } catch (_: Throwable) {}
+            try { captureSession?.close() } catch (_: Throwable) {}
+            captureSession = null
             directVideoSurface = videoSurface
             val dev = cameraDevice ?: return@post
             val sensor = activeSensor ?: return@post
             val prev = previewSurface ?: return@post
-            createSession(dev, sensor, prev, includeYuv = false, includeRaw = false, gen = gen)
+            createSession(dev, sensor, prev, includeYuv = false, includeRaw = false, gen = gen, directVideoOnlyFallback = false)
         }
     }
 
@@ -382,20 +390,25 @@ class SaraviCameraEngine(context: Context) {
         previewSurf: Surface,
         includeYuv: Boolean,
         includeRaw: Boolean,
-        gen: Long
+        gen: Long,
+        directVideoOnlyFallback: Boolean = false
     ) {
         if (gen != openGeneration) return
         val yuvSurf = if (includeYuv) yuvReader?.surface else null
         val rawSurf = if (includeRaw) rawReader?.surface else null
         val vidSurf = directVideoSurface
         val surfaces = buildList {
-            add(previewSurf)
-            if (vidSurf != null) {
+            if (vidSurf != null && directVideoOnlyFallback) {
                 add(vidSurf)
             } else {
-                jpegReader?.surface?.let { add(it) }
-                if (yuvSurf != null) add(yuvSurf)
-                if (rawSurf != null) add(rawSurf)
+                add(previewSurf)
+                if (vidSurf != null) {
+                    add(vidSurf)
+                } else {
+                    jpegReader?.surface?.let { add(it) }
+                    if (yuvSurf != null) add(yuvSurf)
+                    if (rawSurf != null) add(rawSurf)
+                }
             }
         }
         yuvInActiveSession = (vidSurf == null && yuvSurf != null)
@@ -414,7 +427,9 @@ class SaraviCameraEngine(context: Context) {
                         CameraDevice.TEMPLATE_PREVIEW
                     }
                     val builder = device.createCaptureRequest(template).apply {
-                        addTarget(previewSurf)
+                        if (!(vidSurf != null && directVideoOnlyFallback)) {
+                            addTarget(previewSurf)
+                        }
                         if (vidSurf != null) addTarget(vidSurf)
                         if (vidSurf == null && bridgeStreamingEnabled && yuvSurf != null) {
                             addTarget(yuvSurf)
@@ -426,6 +441,7 @@ class SaraviCameraEngine(context: Context) {
                     previewRequestBuilder = builder
                     session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
                     val tag = when {
+                        vidSurf != null && directVideoOnlyFallback -> "DIRECT-VID-ONLY"
                         vidSurf != null -> "DIRECT-REC"
                         includeRaw -> "RAW+JPEG"
                         includeYuv -> "3-STREAM"
@@ -435,6 +451,8 @@ class SaraviCameraEngine(context: Context) {
                 } catch (t: Throwable) {
                     if (includeRaw || includeYuv) {
                         createSession(device, sensor, previewSurf, includeYuv = false, includeRaw = false, gen = gen)
+                    } else if (vidSurf != null && !directVideoOnlyFallback) {
+                        createSession(device, sensor, previewSurf, includeYuv = false, includeRaw = false, gen = gen, directVideoOnlyFallback = true)
                     } else {
                         listener?.onError("Preview start failed: ${t.message}")
                     }
@@ -445,6 +463,9 @@ class SaraviCameraEngine(context: Context) {
                 if (gen != openGeneration) return
                 if (includeRaw || includeYuv) {
                     createSession(device, sensor, previewSurf, includeYuv = false, includeRaw = false, gen = gen)
+                } else if (vidSurf != null && !directVideoOnlyFallback) {
+                    Log.w(TAG, "Direct [preview+video] rejected on id=${sensor.cameraId}, retrying video-only session...")
+                    createSession(device, sensor, previewSurf, includeYuv = false, includeRaw = false, gen = gen, directVideoOnlyFallback = true)
                 } else {
                     listener?.onError("Session config failed on id=${sensor.cameraId} (${sensor.hardwareLevelName})")
                 }
@@ -762,6 +783,14 @@ class SaraviCameraEngine(context: Context) {
             ?: bounded.firstOrNull { it.width == 1280 && it.height == 720 }
             ?: bounded.maxByOrNull { it.width.toLong() * it.height }
             ?: Size(1280, 720)
+    }
+
+    private fun pickPreferredDirectVideoSize(sizes: Array<out Size>, fallback: Size): Size {
+        val landscape = sizes.filter { it.width >= it.height && it.width <= 1920 && it.height <= 1080 }
+        return landscape.firstOrNull { it.width == 1920 && it.height == 1080 }
+            ?: landscape.firstOrNull { it.width == 1280 && it.height == 720 }
+            ?: landscape.maxByOrNull { it.width.toLong() * it.height }
+            ?: if (fallback.width >= fallback.height) fallback else Size(1280, 720)
     }
 
     private fun hwLevelLabel(level: Int): String = when (level) {

@@ -67,6 +67,10 @@ class SaraviGlEngine {
         private set
 
     @Volatile
+    var lastInitDiagnostic: String = "UNINIT"
+        private set
+
+    @Volatile
     var onFrameRendered: (() -> Unit)? = null
 
     @Volatile
@@ -152,15 +156,23 @@ class SaraviGlEngine {
 
     fun updateAiMask(bytes: ByteArray, width: Int, height: Int) {
         if (width <= 0 || height <= 0 || bytes.size < width * height) return
+        val count = width * height
         synchronized(maskLock) {
-            if (maskBuffer == null || maskWidth != width || maskHeight != height) {
-                maskBuffer = ByteBuffer.allocateDirect(width * height)
+            val needBytes = count * 4
+            if (maskBuffer == null || maskWidth != width || maskHeight != height || (maskBuffer?.capacity() ?: 0) < needBytes) {
+                maskBuffer = ByteBuffer.allocateDirect(needBytes)
                 maskWidth = width
                 maskHeight = height
             }
             maskBuffer?.let { bb ->
                 bb.clear()
-                bb.put(bytes, 0, width * height)
+                for (i in 0 until count) {
+                    val m = bytes[i]
+                    bb.put(m)
+                    bb.put(m)
+                    bb.put(m)
+                    bb.put(0xFF.toByte())
+                }
                 bb.position(0)
             }
             hasAiMask = true
@@ -184,32 +196,35 @@ class SaraviGlEngine {
             previewHeight = height.coerceAtLeast(1)
             try {
                 if (!initialized.get()) {
-                    // Create window surface directly first — ZERO PBuffer allocation!
-                    val winSurf = Surface(viewSurfaceTexture)
-                    previewWindowSurface = winSurf
                     val attempts = listOf(
                         Triple(3, true, "ES3+REC"),
                         Triple(3, false, "ES3"),
                         Triple(2, true, "ES2+REC"),
                         Triple(2, false, "ES2")
                     )
+                    val errors = mutableListOf<String>()
                     var success = false
                     var chosenVer = 0
                     for ((ver, wantRec, tag) in attempts) {
-                        if (tryInitWindowGl(winSurf, useEs3 = (ver == 3), includeRecordable = wantRec)) {
+                        // Create a FRESH Surface per retry so Mali BufferQueue never inherits a tainted ANativeWindow!
+                        val winSurf = Surface(viewSurfaceTexture)
+                        previewWindowSurface = winSurf
+                        if (tryInitWindowGl(winSurf, useEs3 = (ver == 3), includeRecordable = wantRec, tag = tag)) {
                             chosenVer = ver
                             success = true
+                            lastInitDiagnostic = "OK:$tag"
                             Log.i(TAG, "EGL window init succeeded via $tag")
                             break
                         }
-                        Log.w(TAG, "EGL window init attempt $tag failed, trying next...")
-                        destroyEglObjects(keepWindowSurface = true)
+                        errors.add(lastInitDiagnostic)
+                        Log.w(TAG, "EGL window init attempt $tag failed ($lastInitDiagnostic), trying next...")
+                        destroyEglObjects(keepWindowSurface = false)
                     }
                     if (!success) {
-                        destroyEglObjects(keepWindowSurface = false)
+                        lastInitDiagnostic = errors.joinToString(" | ").ifBlank { "All window EGL attempts failed" }
                         isUsingDirectBypass = true
                         activeGlVersion = 0
-                        onFallbackDirectSurface("All window EGL attempts failed")
+                        onFallbackDirectSurface(lastInitDiagnostic)
                         return@post
                     }
                     activeGlVersion = chosenVer
@@ -249,36 +264,62 @@ class SaraviGlEngine {
         }
     }
 
-    private fun tryInitWindowGl(winSurf: Surface, useEs3: Boolean, includeRecordable: Boolean): Boolean {
+    private fun tryInitWindowGl(winSurf: Surface, useEs3: Boolean, includeRecordable: Boolean, tag: String): Boolean {
         return try {
             eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (eglDisplay === EGL14.EGL_NO_DISPLAY) return false
+            if (eglDisplay === EGL14.EGL_NO_DISPLAY) {
+                lastInitDiagnostic = "$tag:noDisplay"
+                return false
+            }
             val version = IntArray(2)
-            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return false
+            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+                lastInitDiagnostic = "$tag:eglInit(0x${Integer.toHexString(EGL14.eglGetError())})"
+                return false
+            }
 
             val renderableFlag = if (useEs3) EGL_OPENGL_ES3_BIT else EGL14.EGL_OPENGL_ES2_BIT
-            eglConfig = chooseWindowConfig(renderableFlag, includeRecordable) ?: return false
+            eglConfig = chooseWindowConfig(renderableFlag, includeRecordable) ?: run {
+                lastInitDiagnostic = "$tag:noConfig"
+                return false
+            }
 
             val ctxVersion = if (useEs3) 3 else 2
             val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, ctxVersion, EGL14.EGL_NONE)
             eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            if (eglContext === EGL14.EGL_NO_CONTEXT) return false
+            if (eglContext === EGL14.EGL_NO_CONTEXT) {
+                lastInitDiagnostic = "$tag:noCtx(0x${Integer.toHexString(EGL14.eglGetError())})"
+                return false
+            }
 
             val winAttribs = intArrayOf(EGL14.EGL_NONE)
             previewEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, winSurf, winAttribs, 0)
-            if (previewEglSurface === EGL14.EGL_NO_SURFACE) return false
+            if (previewEglSurface === EGL14.EGL_NO_SURFACE) {
+                lastInitDiagnostic = "$tag:noWinSurf(0x${Integer.toHexString(EGL14.eglGetError())})"
+                return false
+            }
 
-            if (!EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) return false
+            if (!EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
+                lastInitDiagnostic = "$tag:makeCurrent(0x${Integer.toHexString(EGL14.eglGetError())})"
+                return false
+            }
 
             val vsSrc = if (useEs3) SaraviShaders.VERTEX_SHADER_ES3 else SaraviShaders.VERTEX_SHADER_ES2
             val fsSrc = if (useEs3) SaraviShaders.FRAGMENT_SHADER_ES3 else SaraviShaders.FRAGMENT_SHADER_ES2
-            if (!initProgram(vsSrc, fsSrc)) return false
+            if (!initProgram(vsSrc, fsSrc)) {
+                if (!useEs3 && initProgram(SaraviShaders.PASSTHROUGH_VERTEX_ES2, SaraviShaders.PASSTHROUGH_FRAGMENT_ES2)) {
+                    Log.w(TAG, "Using minimal ES2 passthrough shader after full shader compile failed ($lastInitDiagnostic)")
+                } else {
+                    lastInitDiagnostic = "$tag:shader($lastInitDiagnostic)"
+                    return false
+                }
+            }
 
-            // Create OES + AI Mask textures WHILE window EGL context IS CURRENT!
+            // Create OES + GL_RGBA AI Mask textures WHILE window EGL context IS CURRENT!
             initTextures()
             true
         } catch (t: Throwable) {
-            Log.e(TAG, "tryInitWindowGl(es3=$useEs3, rec=$includeRecordable) error: ${t.message}")
+            lastInitDiagnostic = "$tag:ex(${t.message})"
+            Log.e(TAG, "tryInitWindowGl($tag) error: ${t.message}")
             false
         }
     }
@@ -372,7 +413,9 @@ class SaraviGlEngine {
         GLES20.glDeleteShader(vs)
         GLES20.glDeleteShader(fs)
         if (linkStatus[0] == 0) {
-            Log.e(TAG, "Shader link error: ${GLES20.glGetProgramInfoLog(prog)}")
+            val info = GLES20.glGetProgramInfoLog(prog)
+            lastInitDiagnostic = "link:$info".take(80)
+            Log.e(TAG, "Shader link error: $info")
             GLES20.glDeleteProgram(prog)
             return false
         }
@@ -424,14 +467,16 @@ class SaraviGlEngine {
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-        // Initialize 1x1 dummy AI mask texture so sampler2D is always complete
+        // Initialize 1x1 dummy RGBA AI mask texture so sampler2D is strictly complete on ES2 & ES3
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-        val oneByte = ByteBuffer.allocateDirect(1).apply { put(0); position(0) }
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, 1, 1, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, oneByte)
+        val dummyRgba = ByteBuffer.allocateDirect(4).apply {
+            put(0); put(0); put(0); put(0xFF.toByte()); position(0)
+        }
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 1, 1, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, dummyRgba)
 
         cameraSurfaceTexture = SurfaceTexture(oesTextureId).apply {
             setOnFrameAvailableListener({ st -> renderFrame(st) }, glHandler)
@@ -448,9 +493,9 @@ class SaraviGlEngine {
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
             GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
             GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA,
                 maskWidth, maskHeight, 0,
-                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bb
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bb
             )
             maskDirty = false
         }
@@ -566,7 +611,9 @@ class SaraviGlEngine {
         val status = IntArray(1)
         GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
         if (status[0] == 0) {
-            Log.e(TAG, "Shader compile error ($type): ${GLES20.glGetShaderInfoLog(shader)}")
+            val info = GLES20.glGetShaderInfoLog(shader)
+            lastInitDiagnostic = "comp($type):$info".take(80)
+            Log.e(TAG, "Shader compile error ($type): $info")
             GLES20.glDeleteShader(shader)
             return 0
         }
@@ -580,6 +627,10 @@ class SaraviGlEngine {
             if (program != 0) {
                 GLES20.glDeleteProgram(program)
                 program = 0
+            }
+            if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
+                // Always unbind current context/surfaces before destroying on Mali EGL!
+                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             }
             if (encoderEglSurface !== EGL14.EGL_NO_SURFACE) {
                 EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
