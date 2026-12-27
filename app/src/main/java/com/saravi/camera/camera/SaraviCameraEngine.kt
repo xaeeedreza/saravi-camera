@@ -164,7 +164,7 @@ class SaraviCameraEngine(context: Context) {
                         extChars.supportedExtensions.forEach { code ->
                             extLabels.add(
                                 when (code) {
-                                    CameraExtensionCharacteristics.EXTENSION_AUTO -> "AUTO"
+                                    CameraExtensionCharacteristics.EXTENSION_AUTOMATIC -> "AUTO"
                                     CameraExtensionCharacteristics.EXTENSION_HDR -> "HDR"
                                     CameraExtensionCharacteristics.EXTENSION_NIGHT -> "NIGHT"
                                     CameraExtensionCharacteristics.EXTENSION_BOKEH -> "BOKEH"
