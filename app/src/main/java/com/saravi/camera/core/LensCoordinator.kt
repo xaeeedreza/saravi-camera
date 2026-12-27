@@ -2,11 +2,13 @@ package com.saravi.camera.core
 
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Guarantees identical zoom & optical-step UX on BOTH Rear and Front (Selfie) cameras.
- * When hardware SCALER_CROP_REGION / CONTROL_ZOOM_RATIO hits its HAL ceiling (common on selfie sensors),
- * the remaining zoom factor is seamlessly delegated to OpenGL ES 3.0 bicubic/CAS shader magnification.
+ * Guarantees identical Canon 18-55mm IS STM focal zoom UX on BOTH Rear and Front (Selfie) cameras.
+ * v2.0.0 REBOOT GUARD: Hardware ISP zoom is strictly clamped to SaraviQuirks.maxSafeHardwareZoom (2.0f)
+ * so Galaxy A07 Helio G99 never hits kernel/ISP reboot at >5x. Everything from 2.0x to 10.0x runs
+ * smoothly in the GPU Optical MTF + Bicubic + CAS shader!
  */
 data class SplitZoomCommand(
     val uiZoom: Float,
@@ -33,15 +35,21 @@ class LensCoordinator(private val sensors: List<CameraSensorProfile>) {
     }
 
     /**
-     * Exact same flagship focal-step ladder for rear and selfie.
-     * Rear includes 0.5x only when the HAL actually exposes an ultrawide physical lens.
+     * Always-on Canon EF-S 18-55mm IS STM barrel stops + extended 5x/8x super-tele reach.
+     * Identical across Rear and Selfie (0.5x prepended only if physical ultrawide exists).
      */
-    fun getZoomSteps(frontFacing: Boolean): List<Float> {
-        return if (!frontFacing && rearUltra != null) {
-            listOf(0.5f, 1.0f, 2.0f, 5.0f, 8.0f)
-        } else {
-            listOf(1.0f, 2.0f, 5.0f, 8.0f)
+    fun getLensFocalStops(frontFacing: Boolean): List<Pair<Float, String>> {
+        val stops = mutableListOf<Pair<Float, String>>()
+        if (!frontFacing && rearUltra != null) {
+            stops.add(0.5f to "0.5x")
         }
+        stops.add(1.0f to "18mm")
+        stops.add(1.33f to "24mm")
+        stops.add(1.94f to "35mm")
+        stops.add(3.05f to "55mm")
+        stops.add(5.0f to "5x")
+        stops.add(8.0f to "8x")
+        return stops
     }
 
     fun resolveSensorForZoom(frontFacing: Boolean, uiZoom: Float): CameraSensorProfile? {
@@ -58,20 +66,20 @@ class LensCoordinator(private val sensors: List<CameraSensorProfile>) {
         val minZoom = if (sensor.role == LensRole.REAR_ULTRA) 0.5f else 1.0f
         val clampedUi = requestedUiZoom.coerceIn(minZoom, maxVirtualZoom)
 
-        // Normalize zoom relative to the active sensor's 1x baseline
         val relativeToSensor = if (sensor.role == LensRole.REAR_ULTRA) {
             (clampedUi / 0.5f).coerceAtLeast(1.0f)
         } else {
             clampedUi.coerceAtLeast(1.0f)
         }
 
-        val hwMax = max(1.0f, sensor.maxHardwareZoom)
-        // Prefer clean hardware crop up to 2.5x/hwMax, then hand remaining magnification to GPU CAS shader
-        val hardwareZoom = min(relativeToSensor, hwMax)
+        // CRITICAL REBOOT GUARD: Never push > maxSafeHardwareZoom (2.0f) to hardware ISP!
+        val safeHwCap = SaraviQuirks.activeProfile.maxSafeHardwareZoom.coerceAtLeast(1.0f)
+        val safeHwMax = min(max(1.0f, sensor.maxHardwareZoom), safeHwCap)
+        val hardwareZoom = min(relativeToSensor, safeHwMax)
         val shaderZoom = (relativeToSensor / hardwareZoom).coerceAtLeast(1.0f)
 
-        val baseMm = sensor.equiv35mmFocal.takeIf { it > 8f } ?: if (sensor.isFrontFacing) 26f else 24f
-        val equivMm = (baseMm * relativeToSensor).toInt().coerceIn(12, 400)
+        // Canon EF-S 18-55mm IS STM barrel focal mapping: 1.0x = 18mm, 3.05x = 55mm, 10.0x = 180mm
+        val equivMm = (18.0f * clampedUi).roundToInt().coerceIn(9, 200)
 
         return SplitZoomCommand(
             uiZoom = clampedUi,

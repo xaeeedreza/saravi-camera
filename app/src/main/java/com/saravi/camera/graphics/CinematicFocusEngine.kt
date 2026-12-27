@@ -1,11 +1,13 @@
 package com.saravi.camera.graphics
 
 import com.saravi.camera.camera.SaraviCameraEngine
+import com.saravi.camera.core.FocusPlaneMode
 
 /**
- * Apple Cinematic Mode-inspired rack-focus engine.
- * Tracks detected faces (Rear AND Selfie mirror-corrected), locks onto the tapped or primary face,
- * and smoothly interpolates focal center + bokeh radii so focus pulls feel organic instead of snapping.
+ * Canon STM critically-damped DSLR rack-focus engine:
+ *  - AUTO_SUBJECT: tracks faces/tapped subject smoothly
+ *  - NEAR_BG_BLUR: razor-sharp near foreground subject, creamy background bokeh
+ *  - FAR_FG_BLUR: razor-sharp distant background, softly blurred foreground plane
  */
 class CinematicFocusEngine {
 
@@ -13,8 +15,16 @@ class CinematicFocusEngine {
         val timeMs: Long,
         val x: Float,
         val y: Float,
-        val apertureF: Float
+        val apertureF: Float,
+        val focusDistance: Float,
+        val planeMode: String
     )
+
+    var focusPlaneMode: FocusPlaneMode = FocusPlaneMode.AUTO_SUBJECT
+    var targetFocusDistance: Float = 0.35f
+        set(value) { field = value.coerceIn(0.0f, 1.0f) }
+    var currentFocusDistance: Float = 0.35f
+        private set
 
     var targetX = 0.5f
         private set
@@ -31,7 +41,7 @@ class CinematicFocusEngine {
 
     var apertureF: Float = 2.8f
         set(value) {
-            field = value.coerceIn(1.4f, 16.0f)
+            field = value.coerceIn(1.2f, 16.0f)
         }
 
     var lockedManualTap = false
@@ -43,12 +53,12 @@ class CinematicFocusEngine {
     private var recordingStartMs = 0L
 
     val bokehStrength: Float
-        get() = ((16.0f - apertureF) / (16.0f - 1.4f)).coerceIn(0f, 1f)
+        get() = ((16.0f - apertureF) / (16.0f - 1.2f)).coerceIn(0f, 1f)
 
     fun startRecording() {
         recordedKeyframes.clear()
         recordingStartMs = System.currentTimeMillis()
-        recordedKeyframes.add(FocusKeyframe(0L, currentX, currentY, apertureF))
+        recordedKeyframes.add(FocusKeyframe(0L, currentX, currentY, apertureF, currentFocusDistance, focusPlaneMode.name))
     }
 
     fun onTapFocus(normX: Float, normY: Float, faces: List<SaraviCameraEngine.NormalizedFace>) {
@@ -69,14 +79,17 @@ class CinematicFocusEngine {
         }
         if (recordingStartMs > 0L) {
             recordedKeyframes.add(
-                FocusKeyframe(System.currentTimeMillis() - recordingStartMs, targetX, targetY, apertureF)
+                FocusKeyframe(
+                    System.currentTimeMillis() - recordingStartMs,
+                    targetX, targetY, apertureF, targetFocusDistance, focusPlaneMode.name
+                )
             )
         }
     }
 
     fun updateFaces(faces: List<SaraviCameraEngine.NormalizedFace>) {
         if (faces.isEmpty()) return
-        if (!lockedManualTap) {
+        if (!lockedManualTap && focusPlaneMode == FocusPlaneMode.AUTO_SUBJECT) {
             val best = faces.indices.maxByOrNull { i ->
                 val f = faces[i]
                 (f.right - f.left) * (f.bottom - f.top)
@@ -90,9 +103,11 @@ class CinematicFocusEngine {
         }
     }
 
+    /** Canon STM stepping-motor smooth damped interpolation. */
     fun tickSmoothing(alpha: Float = 0.16f) {
         currentX += (targetX - currentX) * alpha
         currentY += (targetY - currentY) * alpha
+        currentFocusDistance += (targetFocusDistance - currentFocusDistance) * 0.14f
     }
 
     fun unlockAutoTracking() {

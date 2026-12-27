@@ -10,38 +10,28 @@ import android.util.Log
 import com.saravi.camera.core.CameraSensorProfile
 import com.saravi.camera.core.CaptureMode
 import com.saravi.camera.core.FlashMode
+import com.saravi.camera.core.FocusPlaneMode
 import com.saravi.camera.core.SaraviQuirks
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Root replacement for CameraX's default CaptureRequestConfig / ExposureControl / ZoomControl.
- * Hardened for MediaTek Helio G99 & Samsung LIMITED HALs (Android 15):
- *  - Every optional key is guarded so unsupported vendor keys NEVER kill the repeating preview.
- *  - TONEMAP_MODE_CONTRAST_CURVE is ONLY enabled on FULL/LEVEL_3 devices (GPU shader handles Log/Filmic on LIMITED).
+ * Root replacement for CameraX's CaptureRequestConfig / ExposureControl / ZoomControl.
+ * v2.0.0:
+ *  - Double-locks hardware zoom <= SaraviQuirks.maxSafeHardwareZoom (2.0f) preventing Galaxy A07 >5x reboot!
+ *  - Adds anti-banding (50Hz/60Hz), hardware manual focus pull (LENS_FOCUS_DISTANCE) when supported,
+ *    and 60fps range selection when exposed by the sensor.
  */
 object SaraviRequestTuner {
 
     private const val TAG = "SaraviRequestTuner"
 
     private val LOG_CURVE_POINTS = floatArrayOf(
-        0.00f, 0.06f,
-        0.10f, 0.19f,
-        0.25f, 0.36f,
-        0.50f, 0.57f,
-        0.75f, 0.77f,
-        0.90f, 0.88f,
-        1.00f, 0.96f
+        0.00f, 0.06f, 0.10f, 0.19f, 0.25f, 0.36f, 0.50f, 0.57f, 0.75f, 0.77f, 0.90f, 0.88f, 1.00f, 0.96f
     )
-
     private val FILMIC_CURVE_POINTS = floatArrayOf(
-        0.00f, 0.00f,
-        0.12f, 0.10f,
-        0.30f, 0.29f,
-        0.55f, 0.58f,
-        0.80f, 0.84f,
-        0.93f, 0.94f,
-        1.00f, 0.99f
+        0.00f, 0.00f, 0.12f, 0.10f, 0.30f, 0.29f, 0.55f, 0.58f, 0.80f, 0.84f, 0.93f, 0.94f, 1.00f, 0.99f
     )
 
     data class CaptureTuning(
@@ -51,6 +41,10 @@ object SaraviRequestTuner {
         val evCompIndex: Int = 0,
         val isLogFlat: Boolean = false,
         val actionMode: Boolean = false,
+        val prefer60Fps: Boolean = true,
+        val antiBanding50Hz: Boolean = true,
+        val focusPlaneMode: FocusPlaneMode = FocusPlaneMode.AUTO_SUBJECT,
+        val focusDistanceNorm: Float = 0.35f,
         val manualIso: Int? = null,
         val manualExposureNs: Long? = null,
         val meteringRect: MeteringRectangle? = null,
@@ -68,31 +62,27 @@ object SaraviRequestTuner {
         val isFullOrLevel3 = sensor.hardwareLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
             sensor.hardwareLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3
 
-        // 1. Edge sharpening — safe modes only on LIMITED HALs
+        // 1. Edge mode
         safeSet {
             val edgeModes = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
             if (edgeModes != null) {
                 val targetEdge = when {
                     isStillCapture && edgeModes.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) && !tuning.isLogFlat ->
                         CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                    quirks.preferMinimalHalSharpening && edgeModes.contains(CaptureRequest.EDGE_MODE_FAST) ->
-                        CaptureRequest.EDGE_MODE_FAST
-                    edgeModes.contains(CaptureRequest.EDGE_MODE_FAST) ->
-                        CaptureRequest.EDGE_MODE_FAST
+                    edgeModes.contains(CaptureRequest.EDGE_MODE_FAST) -> CaptureRequest.EDGE_MODE_FAST
                     else -> null
                 }
                 if (targetEdge != null) builder.set(CaptureRequest.EDGE_MODE, targetEdge)
             }
         }
 
-        // 2. Hardware noise reduction — prioritize clean LOW-NOISE output for 2K quality
+        // 2. Noise reduction mode
         safeSet {
             val nrModes = characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
             if (nrModes != null) {
                 val targetNr = when {
-                    isStillCapture && nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
-                        CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                    tuning.mode == CaptureMode.NIGHT && nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
+                    (isStillCapture || tuning.mode == CaptureMode.NIGHT) &&
+                        nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
                         CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
                     nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
                         CaptureRequest.NOISE_REDUCTION_MODE_FAST
@@ -102,7 +92,7 @@ object SaraviRequestTuner {
             }
         }
 
-        // 3. Hardware Tonemap Curve ONLY on FULL / LEVEL_3 (avoids black frames on MediaTek LIMITED HALs!)
+        // 3. Hardware Tonemap Curve ONLY on FULL/LEVEL_3 (GPU shader applies Canon/Log curves on LIMITED)
         if (isFullOrLevel3) {
             safeSet {
                 val tonemapModes = characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
@@ -115,13 +105,30 @@ object SaraviRequestTuner {
             }
         }
 
-        // 4. Hardware Zoom (guarded for API 30+ minZoomRatio / SCALER_CROP_REGION fallback)
+        // 4. Anti-banding (50Hz/60Hz durability against LED flicker)
         safeSet {
-            val clampedZoom = tuning.hardwareZoom.coerceIn(1.0f, max(1.0f, sensor.maxHardwareZoom))
+            val abModes = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+            if (abModes != null) {
+                val desired = if (tuning.antiBanding50Hz) CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                else CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ
+                val chosen = when {
+                    abModes.contains(desired) -> desired
+                    abModes.contains(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) ->
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+                    else -> null
+                }
+                if (chosen != null) builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, chosen)
+            }
+        }
+
+        // 5. HARD-LOCKED SAFE HARDWARE ZOOM (<= 2.0f prevents Galaxy A07 Helio G99 ISP reboot!)
+        safeSet {
+            val safeCap = min(max(1.0f, sensor.maxHardwareZoom), quirks.maxSafeHardwareZoom)
+            val clampedZoom = tuning.hardwareZoom.coerceIn(1.0f, safeCap)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && sensor.supportsZoomRatioApi) {
                 val range = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
                 if (range != null) {
-                    val safeZoom = clampedZoom.coerceIn(range.lower, range.upper)
+                    val safeZoom = clampedZoom.coerceIn(range.lower, min(range.upper, quirks.maxSafeHardwareZoom))
                     builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, safeZoom)
                 }
             } else {
@@ -136,7 +143,7 @@ object SaraviRequestTuner {
             }
         }
 
-        // 5. Stabilization (OIS / EIS)
+        // 6. Stabilization (OIS / EIS)
         val isVideoMode = tuning.mode == CaptureMode.VIDEO || tuning.mode == CaptureMode.CINEMATIC
         safeSet {
             if (sensor.supportsOis) {
@@ -152,7 +159,7 @@ object SaraviRequestTuner {
             }
         }
 
-        // 6. Face Detection (drives Cinematic yellow/gray focus boxes on Rear & Selfie)
+        // 7. Face Detection
         safeSet {
             if (sensor.supportsFaceDetect) {
                 val faceModes = characteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
@@ -167,25 +174,35 @@ object SaraviRequestTuner {
             }
         }
 
-        // 7. Focus Mode
+        // 8. Focus Mode — real hardware Near/Far focus distance when supported, else continuous AF + GPU dual-plane
         safeSet {
             val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
             if (afModes != null) {
-                val preferredAf = if (isVideoMode) {
-                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                val wantManualFocus = tuning.focusPlaneMode != FocusPlaneMode.AUTO_SUBJECT &&
+                    sensor.minFocusDistance > 0.1f &&
+                    afModes.contains(CaptureRequest.CONTROL_AF_MODE_OFF)
+                if (wantManualFocus) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    // In Camera2 diopters: minFocusDistance = nearest macro, 0.0f = infinity
+                    val diopters = (1.0f - tuning.focusDistanceNorm.coerceIn(0f, 1f)) * sensor.minFocusDistance
+                    builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
                 } else {
-                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                }
-                when {
-                    afModes.contains(preferredAf) -> builder.set(CaptureRequest.CONTROL_AF_MODE, preferredAf)
-                    afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) ->
-                        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-                    else -> builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    val preferredAf = if (isVideoMode) {
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                    } else {
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    }
+                    when {
+                        afModes.contains(preferredAf) -> builder.set(CaptureRequest.CONTROL_AF_MODE, preferredAf)
+                        afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) ->
+                            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                        else -> builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    }
                 }
             }
         }
 
-        // 8. Exposure / Flash / Manual Pro
+        // 9. Exposure / Flash / Manual Pro
         safeSet {
             if (tuning.mode == CaptureMode.PRO && sensor.supportsManualSensor &&
                 tuning.manualIso != null && tuning.manualExposureNs != null
@@ -220,13 +237,11 @@ object SaraviRequestTuner {
             }
         }
 
-        // 9. Lock AE/AWB during Pro recording
         safeSet {
             builder.set(CaptureRequest.CONTROL_AE_LOCK, tuning.lockAeAwb)
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, tuning.lockAeAwb)
         }
 
-        // 10. Metering rect
         tuning.meteringRect?.let { rect ->
             safeSet {
                 val maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
@@ -236,17 +251,17 @@ object SaraviRequestTuner {
             }
         }
 
-        // 11. FPS range ONLY on video modes when confirmed supported
-        if (isVideoMode && sensor.maxFpsRange != null) {
+        // 10. Prefer 60fps range in video modes when supported
+        if (isVideoMode) {
             safeSet {
                 val available = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                if (available != null && available.contains(sensor.maxFpsRange)) {
-                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, sensor.maxFpsRange)
+                val target = if (tuning.prefer60Fps && sensor.fps60Range != null) sensor.fps60Range else sensor.maxFpsRange
+                if (available != null && target != null && available.contains(target)) {
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, target)
                 }
             }
         }
 
-        // 12. High-quality JPEG on still capture
         if (isStillCapture) {
             safeSet { builder.set(CaptureRequest.JPEG_QUALITY, 98.toByte()) }
         }

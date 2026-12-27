@@ -21,18 +21,17 @@ import java.util.concurrent.Executors
 import kotlin.math.max
 
 /**
- * Serialized, LIMITED-HAL-safe root Camera2 engine for Samsung Galaxy A07 / A7 & generic Android:
- *  - Serializes ALL open/close calls on bgHandler with generation counters (zero permission/resume races!)
- *  - Default 2-surface session [Preview, JPEG] guaranteed to succeed on 100% of LIMITED MediaTek HALs.
- *  - Caps YUV stream strictly <= 1280x720 (and ONLY adds it for PC Bridge or Night mode) with automatic
- *    2-surface retry in onConfigureFailed so a black screen from stream rejection is impossible.
- *  - Treats Rear and Front Selfie with 100% parity (zoom, focus, face detection, still capture).
+ * Serialized, LIMITED-HAL-safe root Camera2 engine (v2.0.0):
+ *  - Probes 60fps AE target ranges, minimum focus distance, and hidden Samsung IDs.
+ *  - Emits live ISO/Exposure telemetry for SaraviLightSensorEngine (autonomous ISO 3200/6400).
+ *  - Guaranteed 2-surface [Preview, JPEG] session with automatic retry on 3-stream reject.
  */
 class SaraviCameraEngine(context: Context) {
 
     interface Listener {
         fun onCameraOpened(sensor: CameraSensorProfile, streamMode: String)
         fun onFacesDetected(faces: List<NormalizedFace>)
+        fun onExposureTelemetry(iso: Int?, exposureNs: Long?)
         fun onRawJpegCaptured(bytes: ByteArray, sensor: CameraSensorProfile)
         fun onError(message: String)
     }
@@ -87,7 +86,6 @@ class SaraviCameraEngine(context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "Failed listing camera IDs", e)
         }
-        // Only probe extra vendor IDs AFTER standard cameraIdList ("0", "1", etc.)
         candidateIds.addAll(SaraviQuirks.activeProfile.extraProbeCameraIds)
 
         val rawList = mutableListOf<CameraSensorProfile>()
@@ -122,7 +120,6 @@ class SaraviCameraEngine(context: Context) {
                 val hiRes = highResJpegSizes.maxByOrNull { it.width.toLong() * it.height }
                     ?.takeIf { it.width.toLong() * it.height > maxJpeg.width.toLong() * maxJpeg.height }
 
-                // Cap YUV stream to <= 1280x720 so LIMITED MediaTek HALs never reject 3-stream combos or OOM
                 val bestYuv = yuvSizes
                     .filter { it.width in 640..1280 && it.height in 480..960 }
                     .maxByOrNull { it.width.toLong() * it.height }
@@ -139,12 +136,11 @@ class SaraviCameraEngine(context: Context) {
                 val maxHwZoom = max(maxDigitalZoom, zoomRatioRange?.upper ?: 1.0f)
 
                 val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-                val targetFps = SaraviQuirks.activeProfile.targetVideoFps
-                val bestFps = fpsRanges
-                    .filter { it.upper == targetFps }
-                    .maxByOrNull { it.lower }
+                val best30Fps = fpsRanges.filter { it.upper == 30 }.maxByOrNull { it.lower }
                     ?: fpsRanges.maxByOrNull { it.upper }
+                val fps60Range = fpsRanges.filter { it.upper >= 60 }.maxByOrNull { it.lower }
 
+                val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
                 val eisModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
                 val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
                 val faceModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
@@ -178,11 +174,12 @@ class SaraviCameraEngine(context: Context) {
                     exposureTimeRangeNs = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                     aeCompRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE),
                     aeCompStep = aeStep,
-                    maxFpsRange = bestFps
+                    maxFpsRange = best30Fps,
+                    fps60Range = fps60Range,
+                    minFocusDistance = minFocusDist
                 )
                 rawList.add(profile)
             } catch (_: Throwable) {
-                // Hidden/virtual ID unavailable on this firmware build
             }
         }
 
@@ -235,7 +232,6 @@ class SaraviCameraEngine(context: Context) {
             }
             previewSurface = previewSurf
 
-            // Create JPEG reader with safe bounded default (maxJpegSize), only 50MP hi-res when user opts in
             val jpegSize = if (useHighResJpeg && sensor.highResJpegSize != null) {
                 sensor.highResJpegSize
             } else {
@@ -250,7 +246,6 @@ class SaraviCameraEngine(context: Context) {
                         buf.get(bytes)
                         activeSensor?.let { s -> listener?.onRawJpegCaptured(bytes, s) }
                     } catch (t: Throwable) {
-                        Log.e(TAG, "JPEG read error: ${t.message}")
                         listener?.onError("JPEG read failed: ${t.message}")
                     } finally {
                         try { img.close() } catch (_: Throwable) {}
@@ -335,7 +330,6 @@ class SaraviCameraEngine(context: Context) {
                     }
                     val builder = device.createCaptureRequest(template).apply {
                         addTarget(previewSurf)
-                        // ONLY stream YUV continuously when PC Bridge is actively connected (keeps ISP fast!)
                         if (bridgeStreamingEnabled && yuvSurf != null) {
                             addTarget(yuvSurf)
                         }
@@ -345,10 +339,8 @@ class SaraviCameraEngine(context: Context) {
                     }
                     previewRequestBuilder = builder
                     session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
-                    val modeTag = if (includeYuv) "3-STREAM" else "2-STREAM"
-                    listener?.onCameraOpened(sensor, modeTag)
+                    listener?.onCameraOpened(sensor, if (includeYuv) "3-STREAM" else "2-STREAM")
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Preview start failed: ${t.message}", t)
                     if (includeYuv) {
                         createSession(device, sensor, previewSurf, includeYuv = false, gen = gen)
                     } else {
@@ -360,7 +352,6 @@ class SaraviCameraEngine(context: Context) {
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 if (gen != openGeneration) return
                 if (includeYuv) {
-                    Log.w(TAG, "3-stream rejected on id=${sensor.cameraId}, retrying safe 2-stream [Preview, JPEG]")
                     createSession(device, sensor, previewSurf, includeYuv = false, gen = gen)
                 } else {
                     listener?.onError("Session config failed on id=${sensor.cameraId} (${sensor.hardwareLevelName})")
@@ -437,19 +428,10 @@ class SaraviCameraEngine(context: Context) {
         }
     }
 
-    /**
-     * Crash-proof hardware JPEG capture (Rear & Selfie parity).
-     */
     fun captureFullResJpeg(jpegOrientationDeg: Int) {
         bgHandler.post {
-            val device = cameraDevice ?: run {
-                listener?.onError("Camera not open")
-                return@post
-            }
-            val session = captureSession ?: run {
-                listener?.onError("Session not ready")
-                return@post
-            }
+            val device = cameraDevice ?: run { listener?.onError("Camera not open"); return@post }
+            val session = captureSession ?: run { listener?.onError("Session not ready"); return@post }
             val sensor = activeSensor ?: return@post
             val chars = activeCharacteristics ?: return@post
             val readerSurf = jpegReader?.surface ?: return@post
@@ -466,10 +448,6 @@ class SaraviCameraEngine(context: Context) {
         }
     }
 
-    /**
-     * Optional Night YUV burst fusion when YUV stream is actually active in the session.
-     * Automatically falls back to hardware JPEG capture if YUV isn't active or returns empty.
-     */
     fun captureNightBurstOrJpeg(jpegOrientationDeg: Int, onBurstComplete: (List<RawYuvFrame>) -> Unit) {
         bgHandler.post {
             val device = cameraDevice
@@ -481,7 +459,6 @@ class SaraviCameraEngine(context: Context) {
                 captureFullResJpeg(jpegOrientationDeg)
                 return@post
             }
-
             try {
                 val offsets = intArrayOf(-1, 0, 1)
                 val requests = offsets.map { ev ->
@@ -500,16 +477,12 @@ class SaraviCameraEngine(context: Context) {
                     override fun onCaptureSequenceCompleted(session: CameraCaptureSession, sequenceId: Int, frameNumber: Long) {
                         bgHandler.postDelayed({
                             val snap = yuvRingBuffer.snapshotLatest(3)
-                            if (snap.isEmpty()) {
-                                captureFullResJpeg(jpegOrientationDeg)
-                            } else {
-                                onBurstComplete(snap)
-                            }
+                            if (snap.isEmpty()) captureFullResJpeg(jpegOrientationDeg)
+                            else onBurstComplete(snap)
                         }, 100L)
                     }
                 }, bgHandler)
-            } catch (t: Throwable) {
-                Log.w(TAG, "Night burst fallback to JPEG: ${t.message}")
+            } catch (_: Throwable) {
                 captureFullResJpeg(jpegOrientationDeg)
             }
         }
@@ -522,6 +495,10 @@ class SaraviCameraEngine(context: Context) {
             result: TotalCaptureResult
         ) {
             try {
+                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                listener?.onExposureTelemetry(iso, exp)
+
                 val faces = result.get(CaptureResult.STATISTICS_FACES) ?: return
                 val sensor = activeSensor ?: return
                 val rect = activeCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return

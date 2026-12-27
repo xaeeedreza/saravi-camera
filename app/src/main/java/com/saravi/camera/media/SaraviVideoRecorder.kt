@@ -3,6 +3,7 @@ package com.saravi.camera.media
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.*
+import android.net.Uri
 import android.util.Log
 import android.view.Surface
 import com.saravi.camera.core.SaraviQuirks
@@ -14,11 +15,11 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 2K-capable MediaCodec + MediaMuxer recorder pulling rendered frames from SaraviGlEngine:
- *  - Probes hardware encoder support: 2K QHD (1440x2560 @ 40 Mbps) -> 1080p (30 Mbps) -> 720p (18 Mbps)
- *  - Audio-optional muxing: if mic is denied or busy, video STILL records cleanly (never hangs!)
- *  - Normalized monotonic presentation timestamps preventing A/V drift
- *  - Safe cleanup in every error path
+ * 2K / 60fps-capable MediaCodec + MediaMuxer recorder pulling rendered frames from SaraviGlEngine:
+ *  - Probes hardware encoder support: 2K QHD (1440x2560 @ 44 Mbps) -> 1080p (32 Mbps) -> 720p (18 Mbps)
+ *  - Checks frame-rate support for 60fps with graceful fallback to 30fps
+ *  - Audio-optional muxing: if mic is denied/busy, video STILL records cleanly
+ *  - Atomic MediaStore export returning saved Uri? for instant corner Gallery refresh
  */
 class SaraviVideoRecorder(private val context: Context) {
 
@@ -26,6 +27,7 @@ class SaraviVideoRecorder(private val context: Context) {
         val width: Int,
         val height: Int,
         val bitrateBps: Int,
+        val fps: Int,
         val mime: String
     )
 
@@ -57,35 +59,48 @@ class SaraviVideoRecorder(private val context: Context) {
     var lastAudioLevel: Float = 0f
         private set
 
-    fun selectBestEncoderProfile(preferHevc: Boolean = SaraviQuirks.activeProfile.allowHevcIfSupported): EncoderProfile {
+    fun selectBestEncoderProfile(
+        preferHevc: Boolean = SaraviQuirks.activeProfile.allowHevcIfSupported,
+        targetFps: Int = SaraviQuirks.activeProfile.targetVideoFps
+    ): EncoderProfile {
         val mimes = if (preferHevc) {
             listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
         } else {
             listOf(MediaFormat.MIMETYPE_VIDEO_AVC)
         }
         val candidates = listOf(
-            Triple(1440, 2560, 40_000_000), // True 2K portrait
-            Triple(1080, 1920, 28_000_000), // Full HD portrait
-            Triple(720, 1280, 16_000_000)   // Safe HD fallback
+            Triple(1440, 2560, 44_000_000), // True 2K portrait
+            Triple(1080, 1920, 32_000_000), // Full HD portrait
+            Triple(720, 1280, 18_000_000)   // Safe HD fallback
         )
+        val fpsOptions = if (targetFps >= 60) listOf(60, 30) else listOf(30)
         val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder }
-        for (mime in mimes) {
-            for (info in codecs) {
-                if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
-                val vCaps = try { info.getCapabilitiesForType(mime).videoCapabilities } catch (_: Throwable) { null } ?: continue
-                for ((w, h, br) in candidates) {
-                    if (vCaps.isSizeSupported(w, h) || vCaps.isSizeSupported(h, w)) {
-                        return EncoderProfile(w, h, br, mime)
+
+        for (fps in fpsOptions) {
+            for (mime in mimes) {
+                for (info in codecs) {
+                    if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+                    val vCaps = try { info.getCapabilitiesForType(mime).videoCapabilities } catch (_: Throwable) { null } ?: continue
+                    for ((w, h, br) in candidates) {
+                        val sizeOk = try {
+                            vCaps.areSizeAndRateSupported(w, h, fps.toDouble()) ||
+                                vCaps.areSizeAndRateSupported(h, w, fps.toDouble())
+                        } catch (_: Throwable) {
+                            vCaps.isSizeSupported(w, h) || vCaps.isSizeSupported(h, w)
+                        }
+                        if (sizeOk) {
+                            return EncoderProfile(w, h, br, fps, mime)
+                        }
                     }
                 }
             }
         }
-        return EncoderProfile(1080, 1920, 24_000_000, MediaFormat.MIMETYPE_VIDEO_AVC)
+        return EncoderProfile(1080, 1920, 28_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
     }
 
     @SuppressLint("MissingPermission")
     fun start(
-        fps: Int = SaraviQuirks.activeProfile.targetVideoFps,
+        targetFps: Int = SaraviQuirks.activeProfile.targetVideoFps,
         rotationHint: Int = 0
     ): Pair<Surface, EncoderProfile>? {
         if (isRecording.get()) {
@@ -94,7 +109,7 @@ class SaraviVideoRecorder(private val context: Context) {
             if (s != null && p != null) return s to p
         }
 
-        val profile = selectBestEncoderProfile()
+        val profile = selectBestEncoderProfile(targetFps = targetFps)
         activeProfile = profile
         activeCodecMime = profile.mime
         activeBitrateBps = profile.bitrateBps
@@ -107,7 +122,7 @@ class SaraviVideoRecorder(private val context: Context) {
             val videoFormat = MediaFormat.createVideoFormat(profile.mime, profile.width, profile.height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, profile.bitrateBps)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, profile.fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
             val vc = MediaCodec.createEncoderByType(profile.mime)
@@ -117,7 +132,6 @@ class SaraviVideoRecorder(private val context: Context) {
             videoCodec = vc
             inputSurface = surf
 
-            // Optional audio track (gracefully skipped if mic denied/unavailable)
             hasAudioTrack = false
             try {
                 val sampleRate = 48000
@@ -176,7 +190,7 @@ class SaraviVideoRecorder(private val context: Context) {
     fun stopAndExport(
         styleId: String?,
         focusKeyframes: List<CinematicFocusEngine.FocusKeyframe>?
-    ): File? {
+    ): Uri? {
         if (!isRecording.getAndSet(false)) {
             cleanupInternal()
             return null
@@ -193,9 +207,9 @@ class SaraviVideoRecorder(private val context: Context) {
             val sidecar = if (!focusKeyframes.isNullOrEmpty() || styleId != null) {
                 buildSidecarJson(styleId, focusKeyframes.orEmpty())
             } else null
-            SaraviMediaStore.saveVideo(context, finished, sidecar)
+            val savedUri = SaraviMediaStore.saveVideo(context, finished, sidecar)
             try { finished.delete() } catch (_: Throwable) {}
-            return finished
+            return savedUri
         }
         try { finished?.delete() } catch (_: Throwable) {}
         return null
@@ -310,7 +324,10 @@ class SaraviVideoRecorder(private val context: Context) {
     ): String {
         val obj = JSONObject().apply {
             put("app", "Saravi")
+            put("version", "2.0.0")
+            put("optics", "Canon EOS R5 II + EF-S 18-55mm IS STM")
             put("resolution", "${activeProfile?.width}x${activeProfile?.height}")
+            put("fps", activeProfile?.fps ?: 30)
             put("style", styleId ?: "standard")
             put("codec", activeCodecMime)
             put("bitrateBps", activeBitrateBps)
@@ -321,6 +338,8 @@ class SaraviVideoRecorder(private val context: Context) {
                     put("x", k.x.toDouble())
                     put("y", k.y.toDouble())
                     put("f", k.apertureF.toDouble())
+                    put("dist", k.focusDistance.toDouble())
+                    put("plane", k.planeMode)
                 })
             }
             put("cinematicFocusKeyframes", arr)

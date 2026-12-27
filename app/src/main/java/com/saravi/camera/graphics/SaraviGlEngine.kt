@@ -12,10 +12,9 @@ import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Black-screen-proof EGL14 rendering engine supporting:
- *   1. OpenGL ES 3.0 primary pipeline (with EGL_RECORDABLE_ANDROID)
- *   2. Automatic OpenGL ES 2.0 fallback if ES 3.0 shader/context fails on Mali/MediaTek drivers
- *   3. Direct Surface bypass callback if BOTH GL pipelines fail
+ * Black-screen-proof EGL14 rendering engine with Canon EOS R5 II + 18-55mm IS STM shader uniforms,
+ * Mirror/Flip-V, Dual-Plane Near/Far Focus, autonomous ISO 3200/6400 low-light push, watchdog heartbeat,
+ * and 60fps paced encoder output!
  */
 class SaraviGlEngine {
 
@@ -24,16 +23,21 @@ class SaraviGlEngine {
         val aspectScaleY: Float = 1.0f,
         val shaderZoom: Float = 1.0f,
         val denoiseStrength: Float = 0.72f,
+        val lowLightGain: Float = 0.12f,
+        val opticalTime: Float = 0.0f,
         val stabOffsetX: Float = 0.0f,
         val stabOffsetY: Float = 0.0f,
         val actionCrop: Float = 1.0f,
         val mirrorX: Boolean = false,
+        val flipY: Boolean = false,
         val styleTone: Float = 0.0f,
         val styleColor: Float = 0.0f,
         val styleWarmth: Float = 0.0f,
         val isLogFlat: Boolean = false,
         val isMono: Boolean = false,
         val bokehStrength: Float = 0.0f,
+        val focusPlaneMode: Float = 0.0f,
+        val focusDistance: Float = 0.35f,
         val focusX: Float = 0.5f,
         val focusY: Float = 0.45f,
         val focusRadiusX: Float = 0.24f,
@@ -53,6 +57,12 @@ class SaraviGlEngine {
     @Volatile
     var isUsingDirectBypass: Boolean = false
         private set
+
+    @Volatile
+    var onFrameRendered: (() -> Unit)? = null
+
+    @Volatile
+    var pace60FpsEncoder: Boolean = false
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -91,9 +101,12 @@ class SaraviGlEngine {
     private var uAspectScaleLoc = -1
     private var uShaderZoomLoc = -1
     private var uDenoiseStrengthLoc = -1
+    private var uLowLightGainLoc = -1
+    private var uOpticalTimeLoc = -1
     private var uStabOffsetLoc = -1
     private var uActionCropLoc = -1
     private var uMirrorXLoc = -1
+    private var uFlipYLoc = -1
     private var uCameraTexLoc = -1
     private var uTexelSizeLoc = -1
     private var uStyleToneLoc = -1
@@ -102,6 +115,8 @@ class SaraviGlEngine {
     private var uIsLogFlatLoc = -1
     private var uIsMonoLoc = -1
     private var uBokehStrengthLoc = -1
+    private var uFocusPlaneModeLoc = -1
+    private var uFocusDistanceLoc = -1
     private var uFocusPointLoc = -1
     private var uFocusRadiiLoc = -1
     private var uPortraitLightLoc = -1
@@ -123,7 +138,6 @@ class SaraviGlEngine {
                     if (okEs3) {
                         activeGlVersion = 3
                     } else {
-                        Log.w(TAG, "ES 3.0 failed; falling back to ES 2.0")
                         destroyEglObjects()
                         val okEs2 = tryInitGl(useEs3 = false)
                         if (!okEs2) {
@@ -139,7 +153,6 @@ class SaraviGlEngine {
                     initialized.set(true)
                 }
 
-                // Recreate preview window surface cleanly
                 if (previewEglSurface !== EGL14.EGL_NO_SURFACE) {
                     EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
                     previewEglSurface = EGL14.EGL_NO_SURFACE
@@ -192,10 +205,7 @@ class SaraviGlEngine {
     fun attachEncoderSurface(surface: Surface?, width: Int = 1080, height: Int = 1920) {
         glHandler.post {
             if (encoderEglSurface !== EGL14.EGL_NO_SURFACE) {
-                try {
-                    EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
-                } catch (_: Throwable) {
-                }
+                try { EGL14.eglDestroySurface(eglDisplay, encoderEglSurface) } catch (_: Throwable) {}
                 encoderEglSurface = EGL14.EGL_NO_SURFACE
             }
             if (surface != null && initialized.get() && !isUsingDirectBypass) {
@@ -205,7 +215,7 @@ class SaraviGlEngine {
                     val attribs = intArrayOf(EGL14.EGL_NONE)
                     encoderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, attribs, 0)
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Encoder EGL surface creation failed: ${t.message}")
+                    Log.e(TAG, "Encoder EGL surface failed: ${t.message}")
                     encoderEglSurface = EGL14.EGL_NO_SURFACE
                 }
             }
@@ -308,9 +318,12 @@ class SaraviGlEngine {
         uAspectScaleLoc = GLES20.glGetUniformLocation(program, "uAspectScale")
         uShaderZoomLoc = GLES20.glGetUniformLocation(program, "uShaderZoom")
         uDenoiseStrengthLoc = GLES20.glGetUniformLocation(program, "uDenoiseStrength")
+        uLowLightGainLoc = GLES20.glGetUniformLocation(program, "uLowLightGain")
+        uOpticalTimeLoc = GLES20.glGetUniformLocation(program, "uOpticalTime")
         uStabOffsetLoc = GLES20.glGetUniformLocation(program, "uStabOffset")
         uActionCropLoc = GLES20.glGetUniformLocation(program, "uActionCrop")
         uMirrorXLoc = GLES20.glGetUniformLocation(program, "uMirrorX")
+        uFlipYLoc = GLES20.glGetUniformLocation(program, "uFlipY")
         uCameraTexLoc = GLES20.glGetUniformLocation(program, "uCameraTex")
         uTexelSizeLoc = GLES20.glGetUniformLocation(program, "uTexelSize")
         uStyleToneLoc = GLES20.glGetUniformLocation(program, "uStyleTone")
@@ -319,6 +332,8 @@ class SaraviGlEngine {
         uIsLogFlatLoc = GLES20.glGetUniformLocation(program, "uIsLogFlat")
         uIsMonoLoc = GLES20.glGetUniformLocation(program, "uIsMono")
         uBokehStrengthLoc = GLES20.glGetUniformLocation(program, "uBokehStrength")
+        uFocusPlaneModeLoc = GLES20.glGetUniformLocation(program, "uFocusPlaneMode")
+        uFocusDistanceLoc = GLES20.glGetUniformLocation(program, "uFocusDistance")
         uFocusPointLoc = GLES20.glGetUniformLocation(program, "uFocusPoint")
         uFocusRadiiLoc = GLES20.glGetUniformLocation(program, "uFocusRadii")
         uPortraitLightLoc = GLES20.glGetUniformLocation(program, "uPortraitLight")
@@ -351,12 +366,30 @@ class SaraviGlEngine {
             val s = renderState
             drawPass(previewWidth, previewHeight, s)
             EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+            onFrameRendered?.invoke()
 
             if (encoderEglSurface !== EGL14.EGL_NO_SURFACE) {
+                val baseTsNs = st.timestamp
                 if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
                     drawPass(encoderWidth, encoderHeight, s)
-                    EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, st.timestamp)
+                    EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, baseTsNs)
                     EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+
+                    // Optional 60fps temporal pacing when sensor delivers 30fps
+                    if (pace60FpsEncoder) {
+                        glHandler.postDelayed({
+                            try {
+                                if (encoderEglSurface !== EGL14.EGL_NO_SURFACE &&
+                                    EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
+                                ) {
+                                    drawPass(encoderWidth, encoderHeight, renderState)
+                                    EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, baseTsNs + 16_666_666L)
+                                    EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }, 16L)
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -378,9 +411,12 @@ class SaraviGlEngine {
         if (uAspectScaleLoc >= 0) GLES20.glUniform2f(uAspectScaleLoc, s.aspectScaleX, s.aspectScaleY)
         if (uShaderZoomLoc >= 0) GLES20.glUniform1f(uShaderZoomLoc, s.shaderZoom)
         if (uDenoiseStrengthLoc >= 0) GLES20.glUniform1f(uDenoiseStrengthLoc, s.denoiseStrength)
+        if (uLowLightGainLoc >= 0) GLES20.glUniform1f(uLowLightGainLoc, s.lowLightGain)
+        if (uOpticalTimeLoc >= 0) GLES20.glUniform1f(uOpticalTimeLoc, s.opticalTime)
         if (uStabOffsetLoc >= 0) GLES20.glUniform2f(uStabOffsetLoc, s.stabOffsetX, s.stabOffsetY)
         if (uActionCropLoc >= 0) GLES20.glUniform1f(uActionCropLoc, s.actionCrop)
         if (uMirrorXLoc >= 0) GLES20.glUniform1f(uMirrorXLoc, if (s.mirrorX) 1f else 0f)
+        if (uFlipYLoc >= 0) GLES20.glUniform1f(uFlipYLoc, if (s.flipY) 1f else 0f)
         if (uTexelSizeLoc >= 0) GLES20.glUniform2f(uTexelSizeLoc, 1f / width.toFloat(), 1f / height.toFloat())
         if (uStyleToneLoc >= 0) GLES20.glUniform1f(uStyleToneLoc, s.styleTone)
         if (uStyleColorLoc >= 0) GLES20.glUniform1f(uStyleColorLoc, s.styleColor)
@@ -388,6 +424,8 @@ class SaraviGlEngine {
         if (uIsLogFlatLoc >= 0) GLES20.glUniform1f(uIsLogFlatLoc, if (s.isLogFlat) 1f else 0f)
         if (uIsMonoLoc >= 0) GLES20.glUniform1f(uIsMonoLoc, if (s.isMono) 1f else 0f)
         if (uBokehStrengthLoc >= 0) GLES20.glUniform1f(uBokehStrengthLoc, s.bokehStrength)
+        if (uFocusPlaneModeLoc >= 0) GLES20.glUniform1f(uFocusPlaneModeLoc, s.focusPlaneMode)
+        if (uFocusDistanceLoc >= 0) GLES20.glUniform1f(uFocusDistanceLoc, s.focusDistance)
         if (uFocusPointLoc >= 0) GLES20.glUniform2f(uFocusPointLoc, s.focusX, 1f - s.focusY)
         if (uFocusRadiiLoc >= 0) GLES20.glUniform2f(uFocusRadiiLoc, s.focusRadiusX, s.focusRadiusY)
         if (uPortraitLightLoc >= 0) GLES20.glUniform1f(uPortraitLightLoc, s.portraitLight)

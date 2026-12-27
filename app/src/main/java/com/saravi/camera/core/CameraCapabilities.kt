@@ -26,6 +26,17 @@ enum class FlashMode {
     TORCH
 }
 
+enum class FocusPlaneMode(val shortLabel: String) {
+    AUTO_SUBJECT("AF"),
+    NEAR_BG_BLUR("NEAR"),
+    FAR_FG_BLUR("FAR")
+}
+
+enum class VideoFpsMode(val fps: Int) {
+    FPS_30(30),
+    FPS_60(60)
+}
+
 enum class StylePreset(
     val id: String,
     val label: String,
@@ -35,13 +46,13 @@ enum class StylePreset(
     val isLogFlat: Boolean = false,
     val isMonochrome: Boolean = false
 ) {
-    STANDARD("standard", "Standard", 0.0f, 0.0f, 0.0f),
+    STANDARD("standard", "Canon R5", 0.0f, 0.0f, 0.0f),
     RICH_CONTRAST("rich", "Rich", -0.35f, 0.12f, 0.0f),
     VIBRANT("vibrant", "Vibrant", 0.05f, 0.45f, 0.04f),
     DRAMATIC("dramatic", "Dramatic", -0.55f, -0.15f, -0.05f),
     WARM_GOLD("warm", "Gold", 0.08f, 0.22f, 0.35f),
     COOL_ROSE("rose", "Rose", 0.10f, 0.10f, -0.25f),
-    SARAVI_LOG("log", "Log Flat", 0.30f, -0.55f, 0.0f, isLogFlat = true),
+    SARAVI_LOG("log", "C-Log", 0.30f, -0.55f, 0.0f, isLogFlat = true),
     MONO_NOIR("noir", "Noir", -0.40f, -1.0f, 0.0f, isMonochrome = true)
 }
 
@@ -73,7 +84,9 @@ data class CameraSensorProfile(
     val exposureTimeRangeNs: Range<Long>?,
     val aeCompRange: Range<Int>?,
     val aeCompStep: Float,
-    val maxFpsRange: Range<Int>?
+    val maxFpsRange: Range<Int>?,
+    val fps60Range: Range<Int>? = null,
+    val minFocusDistance: Float = 0f
 ) {
     val maxMegapixels: Float
         get() {

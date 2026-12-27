@@ -9,12 +9,19 @@
     <string name="mode_night">شب</string>
     <string name="permission_needed">برای اجرای ساروی، دسترسی به دوربین و میکروفون لازم است.</string>
     <string name="grant_permission">اعطای دسترسی</string>
-    <string name="inspector_title">بررسی سخت‌افزار ساروی</string>
-    <string name="styles_title">سبک‌های عکاسی</string>
+    <string name="inspector_title">گزارش نوری و دوام ساروی</string>
+    <string name="styles_title">Canon R5 II و سبک‌ها</string>
     <string name="reset_style">بازنشانی</string>
     <string name="lens_rear">پشت</string>
     <string name="lens_front">سلفی</string>
     <string name="saved_media">در DCIM/Saravi ذخیره شد</string>
     <string name="flip_camera">تغییر دوربین</string>
     <string name="no_front_camera">دوربین سلفی پیدا نشد</string>
+    <string name="gallery_title">گالری ساروی</string>
+    <string name="gallery_empty">هنوز عکس یا فیلمی ثبت نشده است.</string>
+    <string name="gallery_close">بستن</string>
+    <string name="gallery_share">اشتراک</string>
+    <string name="gallery_delete">حذف</string>
+    <string name="low_storage_warning">فضای ذخیره کم است (کمتر از ۲۵۰ مگابایت)</string>
+    <string name="thermal_throttle_warning">محافظ حرارتی فعال شد (بالای ۴۳ درجه)</string>
 </resources>

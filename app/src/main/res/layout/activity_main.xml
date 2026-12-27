@@ -27,7 +27,7 @@
         android:background="#FFFFF8E8"
         android:visibility="gone" />
 
-    <!-- Apple Cinematic yellow/gray face boxes & tap-to-focus reticle -->
+    <!-- Face boxes & DSLR tap-to-focus reticle -->
     <com.saravi.camera.ui.FocusOverlayView
         android:id="@+id/focusOverlay"
         android:layout_width="match_parent"
@@ -41,64 +41,64 @@
         android:layout_gravity="top"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="12dp"
-        android:paddingTop="12dp"
-        android:paddingEnd="12dp"
-        android:paddingBottom="8dp">
+        android:paddingStart="10dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="10dp"
+        android:paddingBottom="6dp">
 
         <TextView
             android:id="@+id/btnFlash"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
+            android:layout_height="32dp"
             android:background="@drawable/bg_pill_glass"
             android:gravity="center"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
             android:text="FLASH"
             android:textColor="@color/text_primary"
-            android:textSize="10sp"
+            android:textSize="9.5sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnHiRes"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginStart="6dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_pill_glass"
             android:gravity="center"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
             android:text="2K NR"
             android:textColor="@color/saravi_amber"
-            android:textSize="10sp"
+            android:textSize="9.5sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnDenoise"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginStart="6dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_pill_glass"
             android:gravity="center"
-            android:paddingStart="9dp"
-            android:paddingEnd="9dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
             android:text="NR:72%"
             android:textColor="@color/saravi_teal"
-            android:textSize="10sp"
+            android:textSize="9.5sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnAction"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginStart="6dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_pill_glass"
             android:gravity="center"
-            android:paddingStart="9dp"
-            android:paddingEnd="9dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
             android:text="ACT"
             android:textColor="@color/text_secondary"
-            android:textSize="10sp"
+            android:textSize="9.5sp"
             android:textStyle="bold" />
 
         <Space
@@ -109,88 +109,173 @@
         <TextView
             android:id="@+id/btnStyles"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
+            android:layout_height="32dp"
             android:background="@drawable/bg_pill_glass"
             android:gravity="center"
-            android:paddingStart="9dp"
-            android:paddingEnd="9dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
             android:text="STYLE"
             android:textColor="@color/text_primary"
-            android:textSize="10sp"
+            android:textSize="9.5sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnBridge"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginStart="5dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_pill_glass"
             android:gravity="center"
-            android:paddingStart="9dp"
-            android:paddingEnd="9dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
             android:text="PC"
             android:textColor="@color/text_secondary"
-            android:textSize="10sp"
+            android:textSize="9.5sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnProbe"
-            android:layout_width="32dp"
-            android:layout_height="34dp"
-            android:layout_marginStart="5dp"
+            android:layout_width="30dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_pill_glass"
             android:gravity="center"
             android:text="i"
             android:textColor="@color/saravi_teal"
-            android:textSize="13sp"
+            android:textSize="12sp"
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Live Status Pill + Quick Rear/Selfie Toggle Chip -->
+    <!-- Live Status Pill + Compact Optical Utility Row (Mirror, Flip-V, AF/NEAR/FAR, 60FPS, VOL) -->
     <LinearLayout
         android:id="@+id/statusRow"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="56dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:layout_marginTop="52dp"
+        android:gravity="center_horizontal"
+        android:orientation="vertical">
 
-        <TextView
-            android:id="@+id/tvStatusBadge"
+        <LinearLayout
             android:layout_width="wrap_content"
-            android:layout_height="28dp"
-            android:background="@drawable/bg_pill_glass"
-            android:gravity="center"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
-            android:text="SARAVI 2K • STARTING..."
-            android:textColor="@color/text_primary"
-            android:textSize="10sp"
-            android:textStyle="bold" />
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <TextView
-            android:id="@+id/btnTopFlip"
+            <TextView
+                android:id="@+id/tvStatusBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:background="@drawable/bg_pill_glass"
+                android:gravity="center"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="SARAVI 2K • CANON 18-55"
+                android:textColor="@color/text_primary"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnTopFlip"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginStart="5dp"
+                android:background="@drawable/bg_pill_glass"
+                android:gravity="center"
+                android:paddingStart="9dp"
+                android:paddingEnd="9dp"
+                android:text="@string/lens_front"
+                android:textColor="@color/saravi_amber"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/opticalControlRow"
             android:layout_width="wrap_content"
-            android:layout_height="28dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/bg_pill_glass"
-            android:gravity="center"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp"
-            android:text="@string/lens_front"
-            android:textColor="@color/saravi_amber"
-            android:textSize="10sp"
-            android:textStyle="bold" />
+            android:layout_height="wrap_content"
+            android:layout_marginTop="5dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnMirror"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:background="@drawable/bg_pill_glass"
+                android:gravity="center"
+                android:paddingStart="9dp"
+                android:paddingEnd="9dp"
+                android:text="⇄ MIR"
+                android:textColor="@color/text_secondary"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnFlipV"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginStart="5dp"
+                android:background="@drawable/bg_pill_glass"
+                android:gravity="center"
+                android:paddingStart="9dp"
+                android:paddingEnd="9dp"
+                android:text="⇅ FLIP"
+                android:textColor="@color/text_secondary"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnFocusMode"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginStart="5dp"
+                android:background="@drawable/bg_pill_glass"
+                android:gravity="center"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="FOCUS:AF"
+                android:textColor="@color/saravi_amber"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnFpsToggle"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginStart="5dp"
+                android:background="@drawable/bg_pill_glass"
+                android:gravity="center"
+                android:paddingStart="9dp"
+                android:paddingEnd="9dp"
+                android:text="60FPS"
+                android:textColor="@color/saravi_teal"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnVolMode"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginStart="5dp"
+                android:background="@drawable/bg_pill_glass"
+                android:gravity="center"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:text="V:Z"
+                android:textColor="@color/text_secondary"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- Collapsible 2D Photographic Styles Pad -->
     <LinearLayout
         android:id="@+id/stylePanel"
-        android:layout_width="256dp"
+        android:layout_width="260dp"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginBottom="238dp"
+        android:layout_marginBottom="252dp"
         android:background="@drawable/bg_pill_glass"
         android:orientation="vertical"
         android:padding="12dp"
@@ -251,10 +336,41 @@
         android:background="#CC000000"
         android:gravity="center_horizontal"
         android:orientation="vertical"
-        android:paddingTop="8dp"
-        android:paddingBottom="18dp">
+        android:paddingTop="6dp"
+        android:paddingBottom="16dp">
 
-        <!-- Cinematic / Portrait Aperture f-stop row -->
+        <!-- DSLR Selective Focus Distance Slider (0.25m - ∞) -->
+        <LinearLayout
+            android:id="@+id/focusBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="24dp"
+            android:paddingEnd="24dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvFocusDist"
+                android:layout_width="64dp"
+                android:layout_height="wrap_content"
+                android:text="0.8m"
+                android:textColor="@color/saravi_teal"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <SeekBar
+                android:id="@+id/seekFocusDist"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="100"
+                android:progress="35"
+                android:progressTint="@color/saravi_teal"
+                android:thumbTint="@color/saravi_teal" />
+        </LinearLayout>
+
+        <!-- Cinematic / Portrait Aperture f-stop row (f/1.2 - f/16) -->
         <LinearLayout
             android:id="@+id/apertureBar"
             android:layout_width="match_parent"
@@ -267,11 +383,11 @@
 
             <TextView
                 android:id="@+id/tvAperture"
-                android:layout_width="56dp"
+                android:layout_width="64dp"
                 android:layout_height="wrap_content"
                 android:text="f/2.8"
                 android:textColor="@color/saravi_amber"
-                android:textSize="12sp"
+                android:textSize="11sp"
                 android:textStyle="bold" />
 
             <SeekBar
@@ -280,7 +396,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:max="100"
-                android:progress="10"
+                android:progress="11"
                 android:progressTint="@color/saravi_amber"
                 android:thumbTint="@color/saravi_amber" />
         </LinearLayout>
@@ -337,22 +453,28 @@
             android:layout_height="52dp"
             android:visibility="gone" />
 
-        <!-- Identical Rear & Selfie Zoom Pill Ladder -->
-        <LinearLayout
-            android:id="@+id/zoomPills"
+        <!-- Always-On Canon EF-S 18-55mm IS STM Barrel Stops (Identical on Rear & Selfie) -->
+        <HorizontalScrollView
             android:layout_width="wrap_content"
-            android:layout_height="38dp"
-            android:background="@drawable/bg_pill_glass"
-            android:gravity="center"
-            android:orientation="horizontal"
-            android:paddingStart="6dp"
-            android:paddingEnd="6dp" />
+            android:layout_height="wrap_content"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/zoomPills"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:background="@drawable/bg_pill_glass"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp" />
+        </HorizontalScrollView>
 
         <!-- Mode Carousel -->
         <HorizontalScrollView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="6dp"
             android:scrollbars="none">
 
             <LinearLayout
@@ -366,27 +488,46 @@
                 android:paddingEnd="18dp" />
         </HorizontalScrollView>
 
-        <!-- Shutter + Volume Control Role + High-Visibility Rear/Selfie Switch -->
+        <!-- Bottom-Left Corner Gallery Thumbnail + Center Shutter + High-Visibility Rear/Selfie Switch -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="84dp"
+            android:layout_height="82dp"
             android:layout_marginTop="6dp"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="28dp"
-            android:paddingEnd="28dp">
+            android:paddingStart="24dp"
+            android:paddingEnd="24dp">
 
-            <TextView
-                android:id="@+id/btnVolMode"
+            <FrameLayout
+                android:id="@+id/btnGallery"
                 android:layout_width="58dp"
-                android:layout_height="44dp"
+                android:layout_height="58dp"
                 android:background="@drawable/bg_pill_glass"
-                android:gravity="center"
-                android:text="VOL\nZOOM"
-                android:textAlignment="center"
-                android:textColor="@color/text_secondary"
-                android:textSize="9sp"
-                android:textStyle="bold" />
+                android:clickable="true"
+                android:contentDescription="@string/gallery_title"
+                android:focusable="true"
+                android:padding="3dp">
+
+                <ImageView
+                    android:id="@+id/imgGalleryThumb"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="@string/gallery_title"
+                    android:scaleType="centerCrop"
+                    android:src="@drawable/ic_saravi_portrait" />
+
+                <TextView
+                    android:id="@+id/tvVideoPlayBadge"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:layout_gravity="center"
+                    android:background="#AA000000"
+                    android:gravity="center"
+                    android:text="▶"
+                    android:textColor="@color/saravi_amber"
+                    android:textSize="10sp"
+                    android:visibility="gone" />
+            </FrameLayout>
 
             <Space
                 android:layout_width="0dp"
@@ -395,8 +536,8 @@
 
             <FrameLayout
                 android:id="@+id/btnShutter"
-                android:layout_width="76dp"
-                android:layout_height="76dp"
+                android:layout_width="74dp"
+                android:layout_height="74dp"
                 android:background="@drawable/bg_shutter_ring"
                 android:padding="6dp">
 
@@ -414,8 +555,8 @@
 
             <LinearLayout
                 android:id="@+id/btnFlipCamera"
-                android:layout_width="60dp"
-                android:layout_height="60dp"
+                android:layout_width="58dp"
+                android:layout_height="58dp"
                 android:background="@drawable/bg_pill_glass"
                 android:clickable="true"
                 android:contentDescription="@string/flip_camera"
@@ -424,8 +565,8 @@
                 android:orientation="vertical">
 
                 <ImageView
-                    android:layout_width="28dp"
-                    android:layout_height="28dp"
+                    android:layout_width="26dp"
+                    android:layout_height="26dp"
                     android:contentDescription="@string/flip_camera"
                     android:src="@drawable/ic_flip_camera" />
 

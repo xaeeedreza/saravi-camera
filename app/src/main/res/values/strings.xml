@@ -9,12 +9,19 @@
     <string name="mode_night">NIGHT</string>
     <string name="permission_needed">Camera and microphone access are required for Saravi.</string>
     <string name="grant_permission">Grant Access</string>
-    <string name="inspector_title">Saravi Hardware Probe</string>
-    <string name="styles_title">Photographic Styles</string>
+    <string name="inspector_title">Saravi Optical &amp; Durability Probe</string>
+    <string name="styles_title">Canon R5 II &amp; Styles</string>
     <string name="reset_style">Reset</string>
     <string name="lens_rear">Rear</string>
     <string name="lens_front">Selfie</string>
     <string name="saved_media">Saved to DCIM/Saravi</string>
     <string name="flip_camera">Switch Camera</string>
     <string name="no_front_camera">No selfie camera detected</string>
+    <string name="gallery_title">Saravi Gallery</string>
+    <string name="gallery_empty">No photos or videos captured yet.</string>
+    <string name="gallery_close">Close</string>
+    <string name="gallery_share">Share</string>
+    <string name="gallery_delete">Delete</string>
+    <string name="low_storage_warning">Low storage (&lt;250 MB free)</string>
+    <string name="thermal_throttle_warning">Thermal guard active (&gt;43°C)</string>
 </resources>
