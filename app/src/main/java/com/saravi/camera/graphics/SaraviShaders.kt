@@ -74,6 +74,7 @@ precision mediump float;
         uniform vec2 uFocusRadii;
         uniform vec3 uTapColor;
         uniform float uClaheBoost;
+        uniform float uSharpBoost;
         uniform float uPortraitLight;
         uniform float uFocusPeaking;
         uniform float uZebraEnabled;
@@ -161,32 +162,30 @@ precision mediump float;
 
         float computeDualPlaneCoc(vec2 uv, vec3 yccC) {
             if (uBokehStrength <= 0.01) return 0.0;
-            vec2 rel = (uv - uFocusPoint) / max(uFocusRadii, vec2(0.10));
+            vec2 rel = (uv - uFocusPoint) / max(uFocusRadii, vec2(0.14));
             float radialDist = length(rel);
+            float coreZone = 1.0 - smoothstep(0.58, 1.28, radialDist);
 
             // Edge-aware color affinity around tapped object (isolates ANY tapped object, not only faces)
             vec3 tapYcc = rgbToYCbCr(uTapColor);
-            float chromaDist = length(yccC.yz - tapYcc.yz);
-            float lumaDist = abs(yccC.x - tapYcc.x);
-            float colorAffinity = 1.0 - smoothstep(0.06, 0.24, chromaDist * 1.6 + lumaDist * 0.45);
-            float tapProtect = colorAffinity * (1.0 - smoothstep(0.75, 1.85, radialDist));
+            float colorAffinity = 1.0 - smoothstep(0.05, 0.22, length(yccC.yz - tapYcc.yz) * 1.5 + abs(yccC.x - tapYcc.x) * 0.45);
+            float tapZone = max(coreZone, colorAffinity * (1.0 - smoothstep(0.75, 1.75, radialDist)) * 0.85);
 
             // Optional ML Kit AI person matte (flip Y because Bitmap mask origin is top-left)
             float aiMask = 0.0;
             if (uHasAiMask > 0.5) {
                 aiMask = texture(uMaskTex, vec2(uv.x, 1.0 - uv.y)).r;
             }
-            float subjectMatte = (uHasAiMask > 0.5)
-                ? max(smoothstep(0.28, 0.68, aiMask), tapProtect * 0.85)
-                : max(1.0 - smoothstep(mix(0.55, 0.95, uFocusDistance), mix(1.32, 1.72, uFocusDistance), radialDist), tapProtect * 0.65);
+            float focusZone = (uHasAiMask > 0.5)
+                ? max(smoothstep(0.30, 0.65, aiMask), coreZone * 0.60)
+                : tapZone;
 
             if (uFocusPlaneMode > 1.5) {
-                // FAR_FG_BLUR: blur subject/foreground; keep background/horizon sharp
-                float lowerPlane = smoothstep(0.38 + (1.0 - uFocusDistance) * 0.25, 0.98, 1.0 - uv.y) * 0.72;
-                return max(subjectMatte, lowerPlane) * uBokehStrength;
+                // FAR_FG_BLUR: blur ONLY the tapped spot/subject; rest of frame stays 100% sharp
+                return focusZone * uBokehStrength;
             } else {
-                // AUTO_SUBJECT or NEAR_BG_BLUR: sharp subject; creamy disc background bokeh
-                return (1.0 - subjectMatte) * uBokehStrength;
+                // AUTO_SUBJECT or NEAR_BG_BLUR: tapped spot stays 100% sharp; blur outside into creamy bokeh
+                return (1.0 - focusZone) * uBokehStrength;
             }
         }
 
@@ -222,9 +221,9 @@ precision mediump float;
             vec2 cleanCbCr = mix(yccC.yz, avgCbCr, clamp(effNr * 0.95 + 0.10, 0.0, 1.0));
             vec3 color = yCbCrToRgb(vec3(mix(yccC.x, cleanY, effNr), cleanCbCr));
 
-            // 2. Optical MTF Deconvolution + Local Micro-Contrast (CLAHE approximation)
+            // 2. Optical MTF Deconvolution + Local Micro-Contrast (auto-evolved uSharpBoost)
             vec3 avgN = (nU + nD + nL + nR) * 0.25;
-            float sharpAmt = clamp(0.30 + (uShaderZoom - 1.0) * 0.16, 0.30, 0.95);
+            float sharpAmt = clamp(uSharpBoost + (uShaderZoom - 1.0) * 0.16, 0.22, 1.05);
             color = clamp(color + (color - avgN) * sharpAmt, 0.0, 1.0);
             if (uClaheBoost > 0.01) {
                 vec3 wideBlur = (
@@ -236,11 +235,11 @@ precision mediump float;
                 color = clamp(color + (color - wideBlur) * (0.28 * uClaheBoost), 0.0, 1.0);
             }
 
-            // 3. AI-Matte + Color-Affinity Dual-Plane 13-Tap Disc Bokeh
+            // 3. AI-Matte + Selective Color-Affinity Dual-Plane 13-Tap Disc Bokeh
             float coc = computeDualPlaneCoc(vViewUv, yccC);
             if (coc > 0.02) {
-                vec3 blurred = sampleDiscBokeh13(vTexCoord, mix(1.6, 15.0, coc));
-                color = mix(color, blurred, clamp(coc * 1.12, 0.0, 1.0));
+                vec3 blurred = sampleDiscBokeh13(vTexCoord, mix(4.0, 30.0, coc));
+                color = mix(color, blurred, clamp(coc * 1.25, 0.0, 1.0));
             }
             if (uPortraitLight > 0.01) {
                 vec2 rel = (vViewUv - uFocusPoint) / max(uFocusRadii, vec2(0.10));
@@ -368,6 +367,7 @@ precision mediump float;
         uniform vec2 uFocusRadii;
         uniform vec3 uTapColor;
         uniform float uClaheBoost;
+        uniform float uSharpBoost;
         uniform float uPortraitLight;
         uniform float uFocusPeaking;
         uniform float uZebraEnabled;
@@ -432,24 +432,26 @@ precision mediump float;
             vec3 yccAvg = (yccC + rgbToYCbCr(nU) + rgbToYCbCr(nD) + rgbToYCbCr(nL) + rgbToYCbCr(nR)) * 0.2;
             vec3 color = yCbCrToRgb(vec3(mix(yccC.x, yccAvg.x, effNr * 0.45), mix(yccC.yz, yccAvg.yz, effNr)));
 
-            float sharpAmt = clamp(0.30 + (uShaderZoom - 1.0) * 0.16 + uClaheBoost * 0.18, 0.30, 0.95);
+            float sharpAmt = clamp(uSharpBoost + (uShaderZoom - 1.0) * 0.16 + uClaheBoost * 0.18, 0.22, 1.05);
             vec3 avgN = (nU + nD + nL + nR) * 0.25;
             color = clamp(color + (color - avgN) * sharpAmt, 0.0, 1.0);
 
             if (uBokehStrength > 0.02) {
-                vec2 rel = (vViewUv - uFocusPoint) / max(uFocusRadii, vec2(0.10));
-                float d = length(rel);
+                vec2 rel = (vViewUv - uFocusPoint) / max(uFocusRadii, vec2(0.14));
+                float radialDist = length(rel);
+                float coreZone = 1.0 - smoothstep(0.58, 1.28, radialDist);
                 vec3 tapYcc = rgbToYCbCr(uTapColor);
-                float tapProtect = (1.0 - smoothstep(0.06, 0.24, length(yccC.yz - tapYcc.yz) * 1.6)) * (1.0 - smoothstep(0.75, 1.85, d));
+                float colorAffinity = 1.0 - smoothstep(0.05, 0.22, length(yccC.yz - tapYcc.yz) * 1.5 + abs(yccC.x - tapYcc.x) * 0.45);
+                float tapZone = max(coreZone, colorAffinity * (1.0 - smoothstep(0.75, 1.75, radialDist)) * 0.85);
                 float aiMask = (uHasAiMask > 0.5) ? texture2D(uMaskTex, vec2(vViewUv.x, 1.0 - vViewUv.y)).r : 0.0;
-                float subjectMatte = (uHasAiMask > 0.5)
-                    ? max(smoothstep(0.28, 0.68, aiMask), tapProtect * 0.85)
-                    : max(1.0 - smoothstep(mix(0.55, 0.95, uFocusDistance), mix(1.32, 1.72, uFocusDistance), d), tapProtect * 0.65);
+                float focusZone = (uHasAiMask > 0.5)
+                    ? max(smoothstep(0.30, 0.65, aiMask), coreZone * 0.60)
+                    : tapZone;
                 float coc = (uFocusPlaneMode > 1.5)
-                    ? max(subjectMatte, smoothstep(0.38, 0.98, 1.0 - vViewUv.y) * 0.72) * uBokehStrength
-                    : (1.0 - subjectMatte) * uBokehStrength;
+                    ? focusZone * uBokehStrength
+                    : (1.0 - focusZone) * uBokehStrength;
                 if (coc > 0.02) {
-                    color = mix(color, sampleDiscBokeh9(vTexCoord, mix(1.6, 13.0, coc)), clamp(coc, 0.0, 1.0));
+                    color = mix(color, sampleDiscBokeh9(vTexCoord, mix(4.0, 26.0, coc)), clamp(coc * 1.25, 0.0, 1.0));
                 }
             }
 

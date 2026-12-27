@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.*
 import android.net.Uri
+import android.os.Bundle
 import android.util.Log
 import android.util.Size
 import android.view.Surface
@@ -42,6 +43,14 @@ class SaraviVideoRecorder(private val context: Context) {
     private var audioTrackIndex = -1
     private var hasAudioTrack = false
     private var muxerStarted = false
+    @Volatile
+    private var muxerStartNs = 0L
+    private var videoPtsOffsetUs = Long.MIN_VALUE
+    private var audioPtsOffsetUs = Long.MIN_VALUE
+    private var lastMuxedVideoPtsUs = -1L
+    private var lastMuxedAudioPtsUs = -1L
+    private var videoGotKeyFrame = false
+    private var totalAudioFrames = 0L
 
     private val isRecording = AtomicBoolean(false)
     private var drainThread: Thread? = null
@@ -214,6 +223,13 @@ class SaraviVideoRecorder(private val context: Context) {
             videoTrackIndex = -1
             audioTrackIndex = -1
             muxerStarted = false
+            muxerStartNs = System.nanoTime()
+            videoPtsOffsetUs = Long.MIN_VALUE
+            audioPtsOffsetUs = Long.MIN_VALUE
+            lastMuxedVideoPtsUs = -1L
+            lastMuxedAudioPtsUs = -1L
+            videoGotKeyFrame = false
+            totalAudioFrames = 0L
             startTimeNs = System.nanoTime()
             isRecording.set(true)
 
@@ -281,6 +297,7 @@ class SaraviVideoRecorder(private val context: Context) {
         val rec = audioRecord ?: return
         val ac = audioCodec ?: return
         val pcm = ByteArray(2048)
+        val sampleRate = 48000L
         while (isRecording.get()) {
             try {
                 val read = rec.read(pcm, 0, pcm.size)
@@ -301,7 +318,9 @@ class SaraviVideoRecorder(private val context: Context) {
                     val buf: ByteBuffer? = ac.getInputBuffer(inIdx)
                     buf?.clear()
                     buf?.put(pcm, 0, read)
-                    val ptsUs = ((System.nanoTime() - startTimeNs) / 1000L).coerceAtLeast(0L)
+                    // Deterministic sample-accurate audio PTS (16-bit stereo = 4 bytes/frame)
+                    val ptsUs = (totalAudioFrames * 1_000_000L) / sampleRate
+                    totalAudioFrames += (read / 4).toLong()
                     ac.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
                 }
             } catch (_: Throwable) {
@@ -340,6 +359,17 @@ class SaraviVideoRecorder(private val context: Context) {
                     if (!muxerStarted && videoTrackIndex >= 0 && audioReady) {
                         m.start()
                         muxerStarted = true
+                        muxerStartNs = System.nanoTime()
+                        videoPtsOffsetUs = Long.MIN_VALUE
+                        audioPtsOffsetUs = Long.MIN_VALUE
+                        lastMuxedVideoPtsUs = -1L
+                        lastMuxedAudioPtsUs = -1L
+                        videoGotKeyFrame = false
+                        // Force immediate IDR keyframe so frame 0 renders without black/audio-only lead
+                        try {
+                            val syncParams = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
+                            videoCodec?.setParameters(syncParams)
+                        } catch (_: Throwable) {}
                     }
                 }
             }
@@ -349,9 +379,50 @@ class SaraviVideoRecorder(private val context: Context) {
                     synchronized(this) {
                         val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
                         if (muxerStarted && trackIdx >= 0) {
-                            encoded.position(info.offset)
-                            encoded.limit(info.offset + info.size)
-                            m.writeSampleData(trackIdx, encoded, info)
+                            val wallUs = ((System.nanoTime() - muxerStartNs) / 1000L).coerceAtLeast(0L)
+                            var shouldWrite = true
+                            val normPts: Long
+                            if (isVideo) {
+                                val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                if (!videoGotKeyFrame && !isKey && wallUs <= 400_000L) {
+                                    shouldWrite = false
+                                    normPts = 0L
+                                } else {
+                                    videoGotKeyFrame = true
+                                    if (videoPtsOffsetUs == Long.MIN_VALUE) {
+                                        videoPtsOffsetUs = info.presentationTimeUs - wallUs
+                                    }
+                                    var p = info.presentationTimeUs - videoPtsOffsetUs
+                                    if (lastMuxedVideoPtsUs >= 0L && (p < lastMuxedVideoPtsUs || p - lastMuxedVideoPtsUs > 2_000_000L)) {
+                                        p = maxOf(wallUs, lastMuxedVideoPtsUs + 16_666L)
+                                    } else {
+                                        p = p.coerceAtLeast(lastMuxedVideoPtsUs + 1L)
+                                    }
+                                    lastMuxedVideoPtsUs = p
+                                    normPts = p
+                                }
+                            } else {
+                                // Hold leading audio briefly until video frame 0 has been anchored
+                                if (videoPtsOffsetUs == Long.MIN_VALUE && wallUs <= 350_000L) {
+                                    shouldWrite = false
+                                    normPts = 0L
+                                } else {
+                                    if (audioPtsOffsetUs == Long.MIN_VALUE) {
+                                        audioPtsOffsetUs = info.presentationTimeUs - wallUs
+                                    }
+                                    val p = (info.presentationTimeUs - audioPtsOffsetUs).coerceAtLeast(lastMuxedAudioPtsUs + 1L)
+                                    lastMuxedAudioPtsUs = p
+                                    normPts = p
+                                }
+                            }
+                            if (shouldWrite) {
+                                encoded.position(info.offset)
+                                encoded.limit(info.offset + info.size)
+                                val muxInfo = MediaCodec.BufferInfo().apply {
+                                    set(info.offset, info.size, normPts, info.flags)
+                                }
+                                m.writeSampleData(trackIdx, encoded, muxInfo)
+                            }
                         }
                     }
                 }
@@ -366,7 +437,7 @@ class SaraviVideoRecorder(private val context: Context) {
     ): String {
         val obj = JSONObject().apply {
             put("app", "Saravi")
-            put("version", "3.1.0")
+            put("version", "3.2.0")
             put("optics", "Canon EOS R5 II + EF-S 18-55mm IS STM")
             put("resolution", "${activeProfile?.width}x${activeProfile?.height}")
             put("fps", activeProfile?.fps ?: 30)

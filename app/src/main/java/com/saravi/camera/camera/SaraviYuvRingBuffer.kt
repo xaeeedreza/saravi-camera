@@ -1,6 +1,7 @@
 package com.saravi.camera.camera
 
 import android.media.Image
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -24,6 +25,7 @@ data class RawYuvFrame(
 class SaraviYuvRingBuffer(private val capacity: Int = 6) {
 
     private val lock = ReentrantLock()
+    private val frameReadyCond = lock.newCondition()
     private val ring = arrayOfNulls<RawYuvFrame>(capacity.coerceAtLeast(2))
     private var writeIndex = 0
     private var count = 0
@@ -48,7 +50,21 @@ class SaraviYuvRingBuffer(private val capacity: Int = 6) {
             ring[writeIndex] = frame
             writeIndex = (writeIndex + 1) % ring.size
             if (count < ring.size) count++
+            frameReadyCond.signalAll()
         }
+    }
+
+    /** Zero-polling event wait returning the newest frame as soon as ISP delivers it. */
+    fun waitForNewFrame(lastTimestampNs: Long, timeoutMs: Long = 100L): RawYuvFrame? = lock.withLock {
+        val latest = if (count > 0) ring[(writeIndex - 1 + ring.size) % ring.size] else null
+        if (latest != null && latest.timestampNs != lastTimestampNs) return latest
+        try {
+            frameReadyCond.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            return null
+        }
+        val after = if (count > 0) ring[(writeIndex - 1 + ring.size) % ring.size] else null
+        if (after != null && after.timestampNs != lastTimestampNs) after else null
     }
 
     fun snapshotLatest(maxFrames: Int): List<RawYuvFrame> = lock.withLock {
@@ -81,12 +97,25 @@ class SaraviYuvRingBuffer(private val capacity: Int = 6) {
             return out
         }
 
+        // Fast bulk row copy when pixelStride == 1 with row padding (no byte-by-byte loop!)
+        if (pixelStride == 1) {
+            val limit = buffer.limit()
+            for (r in 0 until height) {
+                val pos = r * rowStride
+                if (pos >= limit) break
+                val len = minOf(width, limit - pos)
+                buffer.position(pos)
+                buffer.get(out, r * width, len)
+            }
+            return out
+        }
+
         val rowBytes = ByteArray(rowStride)
         var dst = 0
         for (r in 0 until height) {
             val remaining = buffer.remaining()
             if (remaining <= 0) break
-            val readLen = if (r == height - 1) minOf(rowStride, remaining) else minOf(rowStride, remaining)
+            val readLen = minOf(rowStride, remaining)
             buffer.get(rowBytes, 0, readLen)
             var src = 0
             for (c in 0 until width) {

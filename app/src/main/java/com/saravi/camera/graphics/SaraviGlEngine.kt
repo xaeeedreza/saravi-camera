@@ -49,6 +49,7 @@ class SaraviGlEngine {
         val tapColorG: Float = 0.5f,
         val tapColorB: Float = 0.5f,
         val claheBoost: Float = 0.35f,
+        val sharpBoost: Float = 0.36f,
         val portraitLight: Float = 0.0f,
         val focusPeaking: Boolean = false,
         val zebraEnabled: Boolean = false
@@ -91,6 +92,7 @@ class SaraviGlEngine {
     private var previewWidth = 1080
     private var previewHeight = 1920
     private var lastEncoderPtsNs = 0L
+    private var encoderStartNs = 0L
     private var encoderFrameCounter = 0L
 
     private var program = 0
@@ -150,6 +152,7 @@ class SaraviGlEngine {
     private var uFocusRadiiLoc = -1
     private var uTapColorLoc = -1
     private var uClaheBoostLoc = -1
+    private var uSharpBoostLoc = -1
     private var uPortraitLightLoc = -1
     private var uFocusPeakingLoc = -1
     private var uZebraEnabledLoc = -1
@@ -381,6 +384,7 @@ class SaraviGlEngine {
                 encoderEglSurface = EGL14.EGL_NO_SURFACE
             }
             lastEncoderPtsNs = 0L
+            encoderStartNs = 0L
             encoderFrameCounter = 0L
             if (surface != null && initialized.get() && !isUsingDirectBypass) {
                 try {
@@ -449,6 +453,7 @@ class SaraviGlEngine {
         uFocusRadiiLoc = GLES20.glGetUniformLocation(program, "uFocusRadii")
         uTapColorLoc = GLES20.glGetUniformLocation(program, "uTapColor")
         uClaheBoostLoc = GLES20.glGetUniformLocation(program, "uClaheBoost")
+        uSharpBoostLoc = GLES20.glGetUniformLocation(program, "uSharpBoost")
         uPortraitLightLoc = GLES20.glGetUniformLocation(program, "uPortraitLight")
         uFocusPeakingLoc = GLES20.glGetUniformLocation(program, "uFocusPeaking")
         uZebraEnabledLoc = GLES20.glGetUniformLocation(program, "uZebraEnabled")
@@ -518,8 +523,10 @@ class SaraviGlEngine {
                 encoderFrameCounter++
                 val tl = timeLapseFactor.coerceIn(1, 10)
                 if (tl == 1 || (encoderFrameCounter % tl.toLong() == 0L)) {
-                    val rawTs = st.timestamp
-                    val baseTsNs = if (rawTs > lastEncoderPtsNs) rawTs else (lastEncoderPtsNs + 33_333_333L)
+                    val nowNs = System.nanoTime()
+                    if (encoderStartNs == 0L) encoderStartNs = nowNs
+                    val relNs = (nowNs - encoderStartNs).coerceAtLeast(0L)
+                    val baseTsNs = relNs.coerceAtLeast(lastEncoderPtsNs + 16_666_666L)
                     val encodeState = s.copy(focusPeaking = false, zebraEnabled = false)
                     if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
                         drawPass(encoderWidth, encoderHeight, encodeState)
@@ -590,6 +597,7 @@ class SaraviGlEngine {
         if (uFocusRadiiLoc >= 0) GLES20.glUniform2f(uFocusRadiiLoc, s.focusRadiusX, s.focusRadiusY)
         if (uTapColorLoc >= 0) GLES20.glUniform3f(uTapColorLoc, s.tapColorR, s.tapColorG, s.tapColorB)
         if (uClaheBoostLoc >= 0) GLES20.glUniform1f(uClaheBoostLoc, s.claheBoost)
+        if (uSharpBoostLoc >= 0) GLES20.glUniform1f(uSharpBoostLoc, s.sharpBoost)
         if (uPortraitLightLoc >= 0) GLES20.glUniform1f(uPortraitLightLoc, s.portraitLight)
         if (uFocusPeakingLoc >= 0) GLES20.glUniform1f(uFocusPeakingLoc, if (s.focusPeaking) 1f else 0f)
         if (uZebraEnabledLoc >= 0) GLES20.glUniform1f(uZebraEnabledLoc, if (s.zebraEnabled) 1f else 0f)

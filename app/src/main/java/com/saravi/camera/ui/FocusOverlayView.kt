@@ -42,6 +42,13 @@ class FocusOverlayView @JvmOverloads constructor(
     var focusLockedBadge: String? = null
         set(value) { field = value; postInvalidate() }
 
+    /** 0 = normal, 1 = keep spot sharp / blur outside, 2 = blur spot / keep outside sharp */
+    var focusZoneMode: Int = 0
+        set(value) { field = value; postInvalidate() }
+
+    var focusZoneRadiusNorm: Float = 0.22f
+        set(value) { field = value.coerceIn(0.10f, 0.45f); postInvalidate() }
+
     var onTapNormalized: ((Float, Float) -> Unit)? = null
 
     private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -69,6 +76,12 @@ class FocusOverlayView @JvmOverloads constructor(
         textSize = 26f
         isFakeBoldText = true
         textAlign = Paint.Align.CENTER
+    }
+    private val zonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#88FFD60A")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        pathEffect = DashPathEffect(floatArrayOf(16f, 12f), 0f)
     }
     private val clearReticleRunnable = Runnable { tapReticle = null; focusLockedBadge = null }
 
@@ -139,6 +152,13 @@ class FocusOverlayView @JvmOverloads constructor(
             canvas.drawLine(rx + half, ry + half, rx + half - arm, ry + half, p)
             canvas.drawLine(rx + half, ry + half, rx + half, ry + half - arm, p)
             canvas.drawCircle(rx, ry, 5f, p)
+
+            if (focusZoneMode != 0) {
+                zonePaint.color = if (focusZoneMode == 2) Color.parseColor("#AA1BC4B9") else Color.parseColor("#AAFFD60A")
+                val zrx = focusZoneRadiusNorm * w
+                val zry = (focusZoneRadiusNorm * 1.18f) * h
+                canvas.drawOval(RectF(rx - zrx, ry - zry, rx + zrx, ry + zry), zonePaint)
+            }
 
             focusLockedBadge?.let { label ->
                 textPaint.color = p.color

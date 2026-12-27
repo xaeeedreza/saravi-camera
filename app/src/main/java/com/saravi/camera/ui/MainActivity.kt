@@ -70,6 +70,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private val segmenter = SaraviSegmenter()
     private lateinit var actionStabilizer: ActionStabilizer
     private lateinit var lightSensorEngine: SaraviLightSensorEngine
+    private lateinit var autoEvolution: SaraviAutoEvolutionEngine
     private lateinit var durabilityGuard: SaraviDurabilityGuard
     private lateinit var videoRecorder: SaraviVideoRecorder
     private lateinit var bridgeServer: SaraviBridgeServer
@@ -111,6 +112,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private var currentEvIndex = 0
     private var manualIso: Int? = null
     private var manualExposureNs: Long? = null
+    private var manualFocusOverride = false
     private var computationalIsoGain = 0.0f
     private var computationalLongExpFrames = 1
     private var currentStylePreset = StylePreset.STANDARD
@@ -157,16 +159,18 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             val effectiveMirror = isFrontFacing xor mirrorEnabled
             val opticalTime = ((System.currentTimeMillis() - startTimeMs) % 60_000L) / 1000f
 
-            val effLowLightGain = maxOf(
+            val evo = autoEvolution.activeGenome
+            val effLowLightGain = (maxOf(
                 lightSensorEngine.lowLightGain,
                 if (currentMode == CaptureMode.PRO) computationalIsoGain else 0f
-            )
+            ) + evo.lowLightBias).coerceIn(0f, 1f)
+            val effDenoise = (denoiseStrength + evo.denoiseBias).coerceIn(0f, 1f)
             glEngine.timeLapseFactor = speedMode.factor
             glEngine.renderState = SaraviGlEngine.RenderState(
                 aspectScaleX = ax,
                 aspectScaleY = ay,
                 shaderZoom = split?.shaderZoom ?: 1.0f,
-                denoiseStrength = denoiseStrength,
+                denoiseStrength = effDenoise,
                 lowLightGain = effLowLightGain,
                 opticalTime = opticalTime,
                 stabOffsetX = if (actionModeEnabled) actionStabilizer.offsetX else 0f,
@@ -174,7 +178,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 actionCrop = if (actionModeEnabled) 1f + SaraviQuirks.activeProfile.cropStabilizationMargin else 1f,
                 mirrorX = effectiveMirror,
                 flipY = flipVerticalEnabled,
-                styleTone = styleTone,
+                styleTone = (styleTone + evo.toneContrastBias).coerceIn(-1f, 1f),
                 styleColor = styleColor,
                 styleWarmth = styleWarmth,
                 isLogFlat = currentStylePreset.isLogFlat,
@@ -189,32 +193,48 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 tapColorR = tapColorR,
                 tapColorG = tapColorG,
                 tapColorB = tapColorB,
-                claheBoost = 0.35f,
+                claheBoost = evo.claheBoost,
+                sharpBoost = evo.sharpBoost,
                 portraitLight = portraitLight,
                 focusPeaking = focusPeakingEnabled,
                 zebraEnabled = zebraEnabled
             )
 
             val now = System.currentTimeMillis()
-            // Periodic ~5 Hz AI segmentation mask + live histogram sample (non-blocking)
-            if (now - lastAuxSampleMs > 200L && (effectiveBokeh > 0.04f || histogramEnabled)) {
+            val sampleInterval = if (effectiveBokeh > 0.04f || histogramEnabled) 200L else 350L
+            // Periodic non-blocking sample for Auto-Evolution + histogram + gated AI segmentation mask
+            if (now - lastAuxSampleMs > sampleInterval) {
                 lastAuxSampleMs = now
                 if (binding.viewfinderTexture.isAvailable) {
                     val sampleBmp = try { binding.viewfinderTexture.getBitmap(160, 120) } catch (_: Throwable) { null }
                     if (sampleBmp != null) {
+                        val t0 = System.nanoTime()
                         if (histogramEnabled) {
                             val bins = computeHistogram64(sampleBmp)
                             binding.histogramView.updateBins(bins)
                         }
-                        if (effectiveBokeh > 0.04f && segmenter.isAvailable) {
+                        if (effectiveBokeh > 0.04f && !focusEngine.lockedManualTap && segmenter.isAvailable) {
                             segmenter.processBitmapAsync(sampleBmp) { mask, mw, mh ->
-                                latestAiMask = mask
-                                latestAiMaskW = mw
-                                latestAiMaskH = mh
-                                glEngine.updateAiMask(mask, mw, mh)
+                                var fg = 0
+                                val total = mw * mh
+                                for (i in 0 until minOf(mask.size, total)) {
+                                    if ((mask[i].toInt() and 0xFF) > 128) fg++
+                                }
+                                val cov = if (total > 0) fg.toFloat() / total.toFloat() else 0f
+                                if (cov in 0.06f..0.78f && !focusEngine.lockedManualTap) {
+                                    latestAiMask = mask
+                                    latestAiMaskW = mw
+                                    latestAiMaskH = mh
+                                    glEngine.updateAiMask(mask, mw, mh)
+                                } else {
+                                    glEngine.clearAiMask()
+                                }
+                                autoEvolution.observeFrameAndEvolve(sampleBmp, effLowLightGain, (System.nanoTime() - t0) / 1_000_000.0)
                                 try { sampleBmp.recycle() } catch (_: Throwable) {}
                             }
                         } else {
+                            glEngine.clearAiMask()
+                            autoEvolution.observeFrameAndEvolve(sampleBmp, effLowLightGain, (System.nanoTime() - t0) / 1_000_000.0)
                             try { sampleBmp.recycle() } catch (_: Throwable) {}
                         }
                     }
@@ -269,6 +289,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             it.refreshVitals()
         }
         lightSensorEngine = SaraviLightSensorEngine(this)
+        autoEvolution = SaraviAutoEvolutionEngine(this)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
@@ -576,26 +597,37 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             }
         }
 
-        // Immediate Tap-to-Blur popup actions
+        // Immediate Tap-to-Blur popup actions (selective spot vs outside!)
         binding.btnTapSharp.setOnClickListener {
+            manualFocusOverride = false
             focusEngine.focusPlaneMode = FocusPlaneMode.AUTO_SUBJECT
             focusEngine.apertureF = 16.0f
             binding.seekAperture.progress = 100
+            binding.focusOverlay.focusZoneMode = 0
+            glEngine.clearAiMask()
             updateOpticalToggleVisuals()
             updateModePanels()
             pushTuning()
         }
         binding.btnTapBlurBg.setOnClickListener {
+            manualFocusOverride = false
+            glEngine.clearAiMask()
             setFocusPlaneMode(FocusPlaneMode.NEAR_BG_BLUR)
-            focusEngine.apertureF = 2.0f
-            binding.seekAperture.progress = 6
-            binding.tvAperture.text = "f/2.0"
+            focusEngine.apertureF = 1.4f
+            binding.seekAperture.progress = 2
+            binding.tvAperture.text = "f/1.4"
+            binding.focusOverlay.focusZoneMode = 1
+            binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
         }
         binding.btnTapBlurFg.setOnClickListener {
+            manualFocusOverride = false
+            glEngine.clearAiMask()
             setFocusPlaneMode(FocusPlaneMode.FAR_FG_BLUR)
-            focusEngine.apertureF = 2.0f
-            binding.seekAperture.progress = 6
-            binding.tvAperture.text = "f/2.0"
+            focusEngine.apertureF = 1.4f
+            binding.seekAperture.progress = 2
+            binding.tvAperture.text = "f/1.4"
+            binding.focusOverlay.focusZoneMode = 2
+            binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
         }
         binding.btnTapLock.setOnClickListener {
             aeAfLocked = !aeAfLocked
@@ -668,8 +700,16 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 flipCameraWithFeedback(binding.btnFlipCamera)
             } else {
                 lastTapMs = now
+                manualFocusOverride = false
+                glEngine.clearAiMask()
                 focusEngine.onTapFocus(nx, ny, latestFaces)
                 sampleTapColor(nx, ny)
+                binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
+                binding.focusOverlay.focusZoneMode = when (focusEngine.focusPlaneMode) {
+                    FocusPlaneMode.NEAR_BG_BLUR -> 1
+                    FocusPlaneMode.FAR_FG_BLUR -> 2
+                    else -> 0
+                }
                 val sx = if (mirrorEnabled) 1f - nx else nx
                 val sy = if (flipVerticalEnabled) 1f - ny else ny
                 cameraEngine.triggerTapFocus(sx, sy, lockAeAf = aeAfLocked)
@@ -688,7 +728,10 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 val norm = progress / 100f
                 focusEngine.targetFocusDistance = norm
                 binding.tvFocusDist.text = formatFocusDistanceLabel(norm)
-                if (fromUser) pushTuning()
+                if (fromUser) {
+                    manualFocusOverride = true
+                    pushTuning()
+                }
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
@@ -870,6 +913,8 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
         isFrontFacing = !isFrontFacing
         currentUiZoom = 1.0f
         aeAfLocked = false
+        manualFocusOverride = false
+        binding.focusOverlay.focusZoneMode = 0
         focusEngine.unlockAutoTracking()
         glEngine.clearAiMask()
         if (isFrontFacing && flashMode == FlashMode.TORCH) {
@@ -1020,6 +1065,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             antiBanding50Hz = antiBanding50Hz,
             focusPlaneMode = focusEngine.focusPlaneMode,
             focusDistanceNorm = focusEngine.targetFocusDistance,
+            manualFocusOverride = manualFocusOverride,
             afLockActive = aeAfLocked,
             manualIso = if (currentMode == CaptureMode.PRO) manualIso else null,
             manualExposureNs = if (currentMode == CaptureMode.PRO) manualExposureNs else null,
@@ -1299,8 +1345,9 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private fun showHardwareInspectorDialog() {
         val quirks = SaraviQuirks.activeProfile
         val sb = StringBuilder()
-        sb.appendLine("Saravi v3.1.0 • ${quirks.profileName}")
+        sb.appendLine("Saravi v3.2.0 • ${quirks.profileName}")
         sb.appendLine("Optics: Canon EOS R5 II + EF-S 18-55mm IS STM")
+        sb.appendLine("Auto-Evolution: ${autoEvolution.statusSummary()}")
         sb.appendLine("AI Seg: ${if (segmenter.isAvailable) "ML Kit Selfie ACTIVE" else "fallback"} | Pipeline: $activeGlTag / $activeStreamMode")
         sb.appendLine("GL Diag: ${glEngine.lastInitDiagnostic}")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")

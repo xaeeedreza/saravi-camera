@@ -77,6 +77,9 @@ class CinematicFocusEngine {
             radiusX = 0.22f
             radiusY = 0.26f
         }
+        // Snap immediately on tap so selective focus zone tracks user touch with zero lag
+        currentX = targetX
+        currentY = targetY
         if (recordingStartMs > 0L) {
             recordedKeyframes.add(
                 FocusKeyframe(

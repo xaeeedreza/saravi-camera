@@ -231,29 +231,30 @@ object MultiFrameEngine {
 
                     val nx = x.toFloat() / max(1, w - 1).toFloat()
 
-                    // AI-Matte + Color-Affinity 13-Tap Golden-Angle Disc Bokeh
+                    // AI-Matte + Selective Color-Affinity 13-Tap Golden-Angle Disc Bokeh (matches GPU shader)
                     if (doBokeh) {
-                        val dx = (nx - focusX) / 0.24f
-                        val dy = (ny - focusY) / 0.30f
+                        val dx = (nx - focusX) / 0.22f
+                        val dy = (ny - focusY) / 0.26f
                         val dist = sqrt(dx * dx + dy * dy)
+                        val coreZone = 1f - smoothstep(0.58f, 1.28f, dist)
                         val cDist = sqrt((cCb - tapCb) * (cCb - tapCb) + (cCr - tapCr) * (cCr - tapCr)) / 255f
-                        val tapProtect = (1f - smoothstep(0.06f, 0.24f, cDist * 1.6f)) * (1f - smoothstep(0.75f, 1.85f, dist))
-                        val subjectMatte = if (hasMask) {
+                        val colorAffinity = 1f - smoothstep(0.05f, 0.22f, cDist * 1.5f)
+                        val tapZone = max(coreZone, colorAffinity * (1f - smoothstep(0.75f, 1.75f, dist)) * 0.85f)
+                        val focusZone = if (hasMask) {
                             val mxIdx = (nx * (maskW - 1)).roundToInt().coerceIn(0, maskW - 1)
                             val maskVal = (aiMask!![myIdx + mxIdx].toInt() and 0xFF) / 255f
-                            max(smoothstep(0.28f, 0.68f, maskVal), tapProtect * 0.85f)
+                            max(smoothstep(0.30f, 0.65f, maskVal), coreZone * 0.60f)
                         } else {
-                            val depthBias = 0.58f + fDist * 0.37f
-                            max(1f - smoothstep(depthBias, depthBias + 0.78f, dist), tapProtect * 0.65f)
+                            tapZone
                         }
 
                         val coc = if (focusPlaneMode == FocusPlaneMode.FAR_FG_BLUR) {
-                            max(subjectMatte, smoothstep(0.38f + (1f - fDist) * 0.25f, 0.98f, ny) * 0.72f) * bokehStrength
+                            focusZone * bokehStrength
                         } else {
-                            (1f - subjectMatte) * bokehStrength
+                            (1f - focusZone) * bokehStrength
                         }
                         if (coc > 0.02f) {
-                            val rad = 3f + coc * 16f
+                            val rad = 5f + coc * 24f
                             var accR = 0f; var accG = 0f; var accB = 0f; var wSum = 0f
                             for (tap in DISC_OFFSETS) {
                                 val tx = (x + (tap.first * rad).roundToInt()).coerceIn(0, w - 1)

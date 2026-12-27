@@ -45,6 +45,7 @@ object SaraviRequestTuner {
         val antiBanding50Hz: Boolean = true,
         val focusPlaneMode: FocusPlaneMode = FocusPlaneMode.AUTO_SUBJECT,
         val focusDistanceNorm: Float = 0.35f,
+        val manualFocusOverride: Boolean = false,
         val afLockActive: Boolean = false,
         val manualIso: Int? = null,
         val manualExposureNs: Long? = null,
@@ -179,7 +180,8 @@ object SaraviRequestTuner {
         safeSet {
             val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
             if (afModes != null) {
-                val wantManualFocus = tuning.focusPlaneMode != FocusPlaneMode.AUTO_SUBJECT &&
+                // Only lock hardware lens focus to manual diopters when user explicitly drags focus slider!
+                val wantManualFocus = tuning.manualFocusOverride &&
                     sensor.minFocusDistance > 0.1f &&
                     afModes.contains(CaptureRequest.CONTROL_AF_MODE_OFF)
                 if (wantManualFocus) {

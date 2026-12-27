@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
 import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
@@ -35,12 +36,21 @@ object SaraviMediaStore {
     )
 
     fun saveBitmapJpeg(context: Context, bitmap: Bitmap, prefix: String = "SARAVI"): Uri? {
-        val fileName = "${prefix}_${System.currentTimeMillis()}.jpg"
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+        val fileName = "${prefix}_$nowMs.jpg"
+        val title = fileName.substringBeforeLast('.')
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.TITLE, title)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER")
+                put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
+                put(MediaStore.Images.Media.DATE_ADDED, nowSec)
+                put(MediaStore.Images.Media.DATE_MODIFIED, nowSec)
+                put(MediaStore.Images.Media.WIDTH, bitmap.width)
+                put(MediaStore.Images.Media.HEIGHT, bitmap.height)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER/")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
@@ -57,7 +67,9 @@ object SaraviMediaStore {
             }
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            values.put(MediaStore.Images.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
             context.contentResolver.update(uri, values, null, null)
+            notifySystemGallery(context, uri, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/jpeg")
             uri
         } else {
             @Suppress("DEPRECATION")
@@ -74,6 +86,7 @@ object SaraviMediaStore {
                     tmp.copyTo(target, overwrite = true)
                     tmp.delete()
                 }
+                MediaScannerConnection.scanFile(context.applicationContext, arrayOf(target.absolutePath), arrayOf("image/jpeg"), null)
                 Uri.fromFile(target)
             } catch (_: Throwable) {
                 tmp.delete()
@@ -83,12 +96,19 @@ object SaraviMediaStore {
     }
 
     fun saveRawJpegBytes(context: Context, bytes: ByteArray, prefix: String = "SARAVI_50MP"): Uri? {
-        val fileName = "${prefix}_${System.currentTimeMillis()}.jpg"
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+        val fileName = "${prefix}_$nowMs.jpg"
+        val title = fileName.substringBeforeLast('.')
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.TITLE, title)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER")
+                put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
+                put(MediaStore.Images.Media.DATE_ADDED, nowSec)
+                put(MediaStore.Images.Media.DATE_MODIFIED, nowSec)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER/")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
@@ -103,7 +123,9 @@ object SaraviMediaStore {
             }
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            values.put(MediaStore.Images.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
             context.contentResolver.update(uri, values, null, null)
+            notifySystemGallery(context, uri, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/jpeg")
             uri
         } else {
             @Suppress("DEPRECATION")
@@ -117,6 +139,7 @@ object SaraviMediaStore {
                     tmp.copyTo(target, overwrite = true)
                     tmp.delete()
                 }
+                MediaScannerConnection.scanFile(context.applicationContext, arrayOf(target.absolutePath), arrayOf("image/jpeg"), null)
                 Uri.fromFile(target)
             } catch (_: Throwable) {
                 tmp.delete()
@@ -126,12 +149,19 @@ object SaraviMediaStore {
     }
 
     fun saveDngBytes(context: Context, bytes: ByteArray, prefix: String = "SARAVI_RAW"): Uri? {
-        val fileName = "${prefix}_${System.currentTimeMillis()}.dng"
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+        val fileName = "${prefix}_$nowMs.dng"
+        val title = fileName.substringBeforeLast('.')
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.TITLE, title)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER")
+                put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
+                put(MediaStore.Images.Media.DATE_ADDED, nowSec)
+                put(MediaStore.Images.Media.DATE_MODIFIED, nowSec)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER/")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
@@ -144,7 +174,9 @@ object SaraviMediaStore {
             }
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            values.put(MediaStore.Images.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
             context.contentResolver.update(uri, values, null, null)
+            notifySystemGallery(context, uri, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/x-adobe-dng")
             uri
         } else {
             @Suppress("DEPRECATION")
@@ -155,6 +187,7 @@ object SaraviMediaStore {
             try {
                 FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
                 if (!tmp.renameTo(target)) { tmp.copyTo(target, overwrite = true); tmp.delete() }
+                MediaScannerConnection.scanFile(context.applicationContext, arrayOf(target.absolutePath), arrayOf("image/x-adobe-dng"), null)
                 Uri.fromFile(target)
             } catch (_: Throwable) { tmp.delete(); null }
         }
@@ -167,12 +200,21 @@ object SaraviMediaStore {
         model: String,
         prefix: String = "SARAVI_DNG16"
     ): Uri? {
-        val fileName = "${prefix}_${System.currentTimeMillis()}.dng"
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+        val fileName = "${prefix}_$nowMs.dng"
+        val title = fileName.substringBeforeLast('.')
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.TITLE, title)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER")
+                put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
+                put(MediaStore.Images.Media.DATE_ADDED, nowSec)
+                put(MediaStore.Images.Media.DATE_MODIFIED, nowSec)
+                put(MediaStore.Images.Media.WIDTH, bitmap.width)
+                put(MediaStore.Images.Media.HEIGHT, bitmap.height)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER/")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
@@ -188,7 +230,9 @@ object SaraviMediaStore {
             }
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            values.put(MediaStore.Images.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
             context.contentResolver.update(uri, values, null, null)
+            notifySystemGallery(context, uri, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/x-adobe-dng")
             uri
         } else {
             @Suppress("DEPRECATION")
@@ -202,19 +246,26 @@ object SaraviMediaStore {
                     out.fd.sync()
                 }
                 if (!tmp.renameTo(target)) { tmp.copyTo(target, overwrite = true); tmp.delete() }
+                MediaScannerConnection.scanFile(context.applicationContext, arrayOf(target.absolutePath), arrayOf("image/x-adobe-dng"), null)
                 Uri.fromFile(target)
             } catch (_: Throwable) { tmp.delete(); null }
         }
     }
 
     fun saveVideo(context: Context, tempMp4: File, sidecarJson: String?): Uri? {
-        val baseName = "SARAVI_${System.currentTimeMillis()}"
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+        val baseName = "SARAVI_$nowMs"
         val fileName = "$baseName.mp4"
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Video.Media.TITLE, baseName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER")
+                put(MediaStore.Video.Media.DATE_TAKEN, nowMs)
+                put(MediaStore.Video.Media.DATE_ADDED, nowSec)
+                put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/$ALBUM_FOLDER/")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
@@ -232,7 +283,9 @@ object SaraviMediaStore {
             }
             values.clear()
             values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            values.put(MediaStore.Video.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
             context.contentResolver.update(uri, values, null, null)
+            notifySystemGallery(context, uri, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video/mp4")
 
             if (sidecarJson != null) {
                 try {
@@ -258,11 +311,34 @@ object SaraviMediaStore {
                 if (sidecarJson != null) {
                     try { File(dir, "$baseName.saravi.json").writeText(sidecarJson) } catch (_: Throwable) {}
                 }
+                MediaScannerConnection.scanFile(context.applicationContext, arrayOf(target.absolutePath), arrayOf("video/mp4"), null)
                 Uri.fromFile(target)
             } catch (_: Throwable) {
                 tmp.delete()
                 null
             }
+        }
+    }
+
+    /** Forces Samsung One UI Gallery & Android MediaProvider to index newly saved photos/videos immediately. */
+    private fun notifySystemGallery(context: Context, uri: Uri, collectionUri: Uri, mimeType: String) {
+        try {
+            var filePath: String? = null
+            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    if (idx >= 0) filePath = c.getString(idx)
+                }
+            }
+            if (!filePath.isNullOrBlank()) {
+                MediaScannerConnection.scanFile(context.applicationContext, arrayOf(filePath), arrayOf(mimeType), null)
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            context.contentResolver.notifyChange(uri, null)
+            context.contentResolver.notifyChange(collectionUri, null)
+        } catch (_: Throwable) {
         }
     }
 
