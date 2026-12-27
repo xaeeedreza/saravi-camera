@@ -509,7 +509,7 @@ class SaraviCameraEngine(context: Context) {
         return if (diagSensor > 0.5f) focalMm * (diag35 / diagSensor) else 24f
     }
 
-    private fun pickPreferred16x9Or4x3(sizes: Array<Size>, maxWidth: Int): Size {
+    private fun pickPreferred16x9Or4x3(sizes: Array<out Size>, maxWidth: Int): Size {
         val bounded = sizes.filter { it.width <= maxWidth && it.height <= maxWidth }
         return bounded.firstOrNull { it.width == 1920 && it.height == 1080 }
             ?: bounded.firstOrNull { it.width == 1440 && it.height == 1080 }
@@ -518,7 +518,7 @@ class SaraviCameraEngine(context: Context) {
     }
 
     private fun hwLevelLabel(level: Int): String = when (level) {
-        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEVEL_3 -> "LEVEL_3"
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
         CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
         CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
         CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
