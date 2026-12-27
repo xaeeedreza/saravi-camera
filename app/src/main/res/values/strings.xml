@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Saravi</string>
+    <string name="mode_cinematic">CINEMATIC</string>
+    <string name="mode_video">VIDEO</string>
+    <string name="mode_photo">PHOTO</string>
+    <string name="mode_portrait">PORTRAIT</string>
+    <string name="mode_pro">PRO</string>
+    <string name="mode_night">NIGHT</string>
+    <string name="permission_needed">Camera and microphone access are required for Saravi.</string>
+    <string name="grant_permission">Grant Access</string>
+    <string name="inspector_title">Saravi Hardware Probe</string>
+    <string name="styles_title">Photographic Styles</string>
+    <string name="reset_style">Reset</string>
+    <string name="lens_rear">Rear</string>
+    <string name="lens_front">Selfie</string>
+    <string name="saved_media">Saved to DCIM/Saravi</string>
+</resources>

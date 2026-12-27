@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ساروی</string>
+    <string name="mode_cinematic">سینماتیک</string>
+    <string name="mode_video">فیلم</string>
+    <string name="mode_photo">عکس</string>
+    <string name="mode_portrait">پرتره</string>
+    <string name="mode_pro">پرو</string>
+    <string name="mode_night">شب</string>
+    <string name="permission_needed">برای اجرای ساروی، دسترسی به دوربین و میکروفون لازم است.</string>
+    <string name="grant_permission">اعطای دسترسی</string>
+    <string name="inspector_title">بررسی سخت‌افزار ساروی</string>
+    <string name="styles_title">سبک‌های عکاسی</string>
+    <string name="reset_style">بازنشانی</string>
+    <string name="lens_rear">پشت</string>
+    <string name="lens_front">سلفی</string>
+    <string name="saved_media">در DCIM/Saravi ذخیره شد</string>
+</resources>

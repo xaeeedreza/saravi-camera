@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Temporary adaptive vector icon until the photorealistic woman glassmorphic portrait icon is dropped in -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M54,24 A30,30 0 1,0 54,84 A30,30 0 1,0 54,24 Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#CCFFFFFF"
+        android:fillColor="#22FFFFFF" />
+    <path
+        android:pathData="M54,35 A19,19 0 1,0 54,73 A19,19 0 1,0 54,35 Z"
+        android:strokeWidth="2.2"
+        android:strokeColor="#FFFFD60A"
+        android:fillColor="#33081526" />
+    <path
+        android:pathData="M54,43 A11,11 0 1,0 54,65 A11,11 0 1,0 54,43 Z"
+        android:fillColor="#801BC4B9" />
+    <path
+        android:pathData="M48,46 A4,4 0 1,0 48,54 A4,4 0 1,0 48,46 Z"
+        android:fillColor="#E6FFFFFF" />
+</vector>
