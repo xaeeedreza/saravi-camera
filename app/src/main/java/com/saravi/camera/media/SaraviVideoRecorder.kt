@@ -73,7 +73,11 @@ class SaraviVideoRecorder(private val context: Context) {
             Triple(1080, 1920, 32_000_000), // Full HD portrait
             Triple(720, 1280, 18_000_000)   // Safe HD fallback
         )
-        val fpsOptions = if (targetFps >= 60) listOf(60, 30) else listOf(30)
+        val fpsOptions = when {
+            targetFps >= 60 -> listOf(60, 30)
+            targetFps <= 24 -> listOf(24, 30)
+            else -> listOf(30)
+        }
         val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder }
 
         for (fps in fpsOptions) {
@@ -324,7 +328,7 @@ class SaraviVideoRecorder(private val context: Context) {
     ): String {
         val obj = JSONObject().apply {
             put("app", "Saravi")
-            put("version", "2.0.0")
+            put("version", "3.0.0")
             put("optics", "Canon EOS R5 II + EF-S 18-55mm IS STM")
             put("resolution", "${activeProfile?.width}x${activeProfile?.height}")
             put("fps", activeProfile?.fps ?: 30)

@@ -33,8 +33,29 @@ enum class FocusPlaneMode(val shortLabel: String) {
 }
 
 enum class VideoFpsMode(val fps: Int) {
+    FPS_24(24),
     FPS_30(30),
     FPS_60(60)
+}
+
+enum class GridOverlayMode(val shortLabel: String) {
+    OFF("GRID:OFF"),
+    THIRDS("3x3"),
+    GOLDEN("GOLD"),
+    CROSSHAIR("CROSS")
+}
+
+enum class TimerMode(val seconds: Int, val shortLabel: String) {
+    OFF(0, "T:OFF"),
+    SEC_3(3, "3s"),
+    SEC_5(5, "5s"),
+    SEC_10(10, "10s")
+}
+
+enum class VideoSpeedMode(val factor: Int, val shortLabel: String) {
+    NORMAL_1X(1, "1x"),
+    TIMELAPSE_2X(2, "TL:2x"),
+    TIMELAPSE_5X(5, "TL:5x")
 }
 
 enum class StylePreset(
@@ -86,7 +107,8 @@ data class CameraSensorProfile(
     val aeCompStep: Float,
     val maxFpsRange: Range<Int>?,
     val fps60Range: Range<Int>? = null,
-    val minFocusDistance: Float = 0f
+    val minFocusDistance: Float = 0f,
+    val supportedExtensions: List<String> = emptyList()
 ) {
     val maxMegapixels: Float
         get() {

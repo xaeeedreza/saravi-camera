@@ -12,9 +12,12 @@ import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Black-screen-proof EGL14 rendering engine with Canon EOS R5 II + 18-55mm IS STM shader uniforms,
- * Mirror/Flip-V, Dual-Plane Near/Far Focus, autonomous ISO 3200/6400 low-light push, watchdog heartbeat,
- * and 60fps paced encoder output!
+ * Saravi v3.0.0 ARM Mali-G57 / Helio G99 Hardened EGL14 Engine:
+ *  - ROOT FIX: COMPLETELY REMOVES eglCreatePbufferSurface!
+ *    Window surface (EGL_WINDOW_BIT) is created & made current FIRST, THEN shaders/textures compile!
+ *  - Adds GL_TEXTURE1 AI person segmentation matte upload (ML Kit Selfie Segmentation).
+ *  - Strictly monotonic encoder presentation timestamps so MediaMuxer never drops frames.
+ *  - Supports ES3+recordable -> ES3 -> ES2+recordable -> ES2 fallback chain.
  */
 class SaraviGlEngine {
 
@@ -42,8 +45,13 @@ class SaraviGlEngine {
         val focusY: Float = 0.45f,
         val focusRadiusX: Float = 0.24f,
         val focusRadiusY: Float = 0.30f,
+        val tapColorR: Float = 0.5f,
+        val tapColorG: Float = 0.5f,
+        val tapColorB: Float = 0.5f,
+        val claheBoost: Float = 0.35f,
         val portraitLight: Float = 0.0f,
-        val focusPeaking: Boolean = false
+        val focusPeaking: Boolean = false,
+        val zebraEnabled: Boolean = false
     )
 
     private val glThread = HandlerThread("SaraviGlEngine").also { it.start() }
@@ -64,6 +72,9 @@ class SaraviGlEngine {
     @Volatile
     var pace60FpsEncoder: Boolean = false
 
+    @Volatile
+    var timeLapseFactor: Int = 1
+
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
@@ -75,9 +86,21 @@ class SaraviGlEngine {
     private var encoderHeight = 1920
     private var previewWidth = 1080
     private var previewHeight = 1920
+    private var lastEncoderPtsNs = 0L
+    private var encoderFrameCounter = 0L
 
     private var program = 0
     private var oesTextureId = 0
+    private var maskTextureId = 0
+    @Volatile
+    private var hasAiMask = false
+    private var maskBuffer: ByteBuffer? = null
+    private var maskWidth = 0
+    private var maskHeight = 0
+    @Volatile
+    private var maskDirty = false
+    private val maskLock = Any()
+
     var cameraSurfaceTexture: SurfaceTexture? = null
         private set
 
@@ -108,6 +131,8 @@ class SaraviGlEngine {
     private var uMirrorXLoc = -1
     private var uFlipYLoc = -1
     private var uCameraTexLoc = -1
+    private var uMaskTexLoc = -1
+    private var uHasAiMaskLoc = -1
     private var uTexelSizeLoc = -1
     private var uStyleToneLoc = -1
     private var uStyleColorLoc = -1
@@ -119,8 +144,33 @@ class SaraviGlEngine {
     private var uFocusDistanceLoc = -1
     private var uFocusPointLoc = -1
     private var uFocusRadiiLoc = -1
+    private var uTapColorLoc = -1
+    private var uClaheBoostLoc = -1
     private var uPortraitLightLoc = -1
     private var uFocusPeakingLoc = -1
+    private var uZebraEnabledLoc = -1
+
+    fun updateAiMask(bytes: ByteArray, width: Int, height: Int) {
+        if (width <= 0 || height <= 0 || bytes.size < width * height) return
+        synchronized(maskLock) {
+            if (maskBuffer == null || maskWidth != width || maskHeight != height) {
+                maskBuffer = ByteBuffer.allocateDirect(width * height)
+                maskWidth = width
+                maskHeight = height
+            }
+            maskBuffer?.let { bb ->
+                bb.clear()
+                bb.put(bytes, 0, width * height)
+                bb.position(0)
+            }
+            hasAiMask = true
+            maskDirty = true
+        }
+    }
+
+    fun clearAiMask() {
+        hasAiMask = false
+    }
 
     fun attachPreviewSurface(
         viewSurfaceTexture: SurfaceTexture,
@@ -134,27 +184,44 @@ class SaraviGlEngine {
             previewHeight = height.coerceAtLeast(1)
             try {
                 if (!initialized.get()) {
-                    val okEs3 = tryInitGl(useEs3 = true)
-                    if (okEs3) {
-                        activeGlVersion = 3
-                    } else {
-                        destroyEglObjects()
-                        val okEs2 = tryInitGl(useEs3 = false)
-                        if (!okEs2) {
-                            destroyEglObjects()
-                            isUsingDirectBypass = true
-                            activeGlVersion = 0
-                            onFallbackDirectSurface("Both GLES3 and GLES2 init failed")
-                            return@post
+                    // Create window surface directly first — ZERO PBuffer allocation!
+                    val winSurf = Surface(viewSurfaceTexture)
+                    previewWindowSurface = winSurf
+                    val attempts = listOf(
+                        Triple(3, true, "ES3+REC"),
+                        Triple(3, false, "ES3"),
+                        Triple(2, true, "ES2+REC"),
+                        Triple(2, false, "ES2")
+                    )
+                    var success = false
+                    var chosenVer = 0
+                    for ((ver, wantRec, tag) in attempts) {
+                        if (tryInitWindowGl(winSurf, useEs3 = (ver == 3), includeRecordable = wantRec)) {
+                            chosenVer = ver
+                            success = true
+                            Log.i(TAG, "EGL window init succeeded via $tag")
+                            break
                         }
-                        activeGlVersion = 2
+                        Log.w(TAG, "EGL window init attempt $tag failed, trying next...")
+                        destroyEglObjects(keepWindowSurface = true)
                     }
-                    initOesTexture()
+                    if (!success) {
+                        destroyEglObjects(keepWindowSurface = false)
+                        isUsingDirectBypass = true
+                        activeGlVersion = 0
+                        onFallbackDirectSurface("All window EGL attempts failed")
+                        return@post
+                    }
+                    activeGlVersion = chosenVer
+                    isUsingDirectBypass = false
                     initialized.set(true)
+                    cameraSurfaceTexture?.let { onReady(it, activeGlVersion) }
+                    return@post
                 }
 
+                // Already initialized: rebind new preview window surface cleanly
                 if (previewEglSurface !== EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
+                    try { EGL14.eglDestroySurface(eglDisplay, previewEglSurface) } catch (_: Throwable) {}
                     previewEglSurface = EGL14.EGL_NO_SURFACE
                 }
                 previewWindowSurface?.release()
@@ -164,7 +231,7 @@ class SaraviGlEngine {
                 val attribs = intArrayOf(EGL14.EGL_NONE)
                 previewEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, winSurf, attribs, 0)
                 if (previewEglSurface === EGL14.EGL_NO_SURFACE) {
-                    throw RuntimeException("eglCreateWindowSurface returned EGL_NO_SURFACE")
+                    throw RuntimeException("eglCreateWindowSurface failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
                 }
                 if (!EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                     throw RuntimeException("eglMakeCurrent failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
@@ -173,13 +240,77 @@ class SaraviGlEngine {
                 cameraSurfaceTexture?.let { onReady(it, activeGlVersion) }
             } catch (t: Throwable) {
                 Log.e(TAG, "attachPreviewSurface failed: ${t.message}", t)
-                destroyEglObjects()
+                destroyEglObjects(keepWindowSurface = false)
                 initialized.set(false)
                 isUsingDirectBypass = true
                 activeGlVersion = 0
-                onFallbackDirectSurface(t.message ?: "EGL init error")
+                onFallbackDirectSurface(t.message ?: "EGL window init error")
             }
         }
+    }
+
+    private fun tryInitWindowGl(winSurf: Surface, useEs3: Boolean, includeRecordable: Boolean): Boolean {
+        return try {
+            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            if (eglDisplay === EGL14.EGL_NO_DISPLAY) return false
+            val version = IntArray(2)
+            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return false
+
+            val renderableFlag = if (useEs3) EGL_OPENGL_ES3_BIT else EGL14.EGL_OPENGL_ES2_BIT
+            eglConfig = chooseWindowConfig(renderableFlag, includeRecordable) ?: return false
+
+            val ctxVersion = if (useEs3) 3 else 2
+            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, ctxVersion, EGL14.EGL_NONE)
+            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+            if (eglContext === EGL14.EGL_NO_CONTEXT) return false
+
+            val winAttribs = intArrayOf(EGL14.EGL_NONE)
+            previewEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, winSurf, winAttribs, 0)
+            if (previewEglSurface === EGL14.EGL_NO_SURFACE) return false
+
+            if (!EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) return false
+
+            val vsSrc = if (useEs3) SaraviShaders.VERTEX_SHADER_ES3 else SaraviShaders.VERTEX_SHADER_ES2
+            val fsSrc = if (useEs3) SaraviShaders.FRAGMENT_SHADER_ES3 else SaraviShaders.FRAGMENT_SHADER_ES2
+            if (!initProgram(vsSrc, fsSrc)) return false
+
+            // Create OES + AI Mask textures WHILE window EGL context IS CURRENT!
+            initTextures()
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "tryInitWindowGl(es3=$useEs3, rec=$includeRecordable) error: ${t.message}")
+            false
+        }
+    }
+
+    private fun chooseWindowConfig(renderableBit: Int, includeRecordable: Boolean): EGLConfig? {
+        val attribs = if (includeRecordable) {
+            intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_RENDERABLE_TYPE, renderableBit,
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL14.EGL_NONE
+            )
+        } else {
+            intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_RENDERABLE_TYPE, renderableBit,
+                EGL14.EGL_NONE
+            )
+        }
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val num = IntArray(1)
+        return if (EGL14.eglChooseConfig(eglDisplay, attribs, 0, configs, 0, 1, num, 0) && num[0] > 0) {
+            configs[0]
+        } else null
     }
 
     fun detachPreviewSurface() {
@@ -208,6 +339,8 @@ class SaraviGlEngine {
                 try { EGL14.eglDestroySurface(eglDisplay, encoderEglSurface) } catch (_: Throwable) {}
                 encoderEglSurface = EGL14.EGL_NO_SURFACE
             }
+            lastEncoderPtsNs = 0L
+            encoderFrameCounter = 0L
             if (surface != null && initialized.get() && !isUsingDirectBypass) {
                 try {
                     encoderWidth = width.coerceAtLeast(1)
@@ -220,73 +353,6 @@ class SaraviGlEngine {
                 }
             }
         }
-    }
-
-    private fun tryInitGl(useEs3: Boolean): Boolean {
-        return try {
-            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (eglDisplay === EGL14.EGL_NO_DISPLAY) return false
-            val version = IntArray(2)
-            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return false
-
-            val renderableFlag = if (useEs3) EGL_OPENGL_ES3_BIT else EGL14.EGL_OPENGL_ES2_BIT
-            eglConfig = chooseConfig(renderableFlag, includeRecordable = true)
-                ?: chooseConfig(EGL14.EGL_OPENGL_ES2_BIT, includeRecordable = true)
-                ?: chooseConfig(EGL14.EGL_OPENGL_ES2_BIT, includeRecordable = false)
-                ?: return false
-
-            val ctxVersion = if (useEs3) 3 else 2
-            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, ctxVersion, EGL14.EGL_NONE)
-            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            if (eglContext === EGL14.EGL_NO_CONTEXT) return false
-
-            val pbuf = EGL14.eglCreatePbufferSurface(
-                eglDisplay, eglConfig, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0
-            )
-            if (pbuf === EGL14.EGL_NO_SURFACE) return false
-            if (!EGL14.eglMakeCurrent(eglDisplay, pbuf, pbuf, eglContext)) {
-                EGL14.eglDestroySurface(eglDisplay, pbuf)
-                return false
-            }
-
-            val vsSrc = if (useEs3) SaraviShaders.VERTEX_SHADER_ES3 else SaraviShaders.VERTEX_SHADER_ES2
-            val fsSrc = if (useEs3) SaraviShaders.FRAGMENT_SHADER_ES3 else SaraviShaders.FRAGMENT_SHADER_ES2
-            val ok = initProgram(vsSrc, fsSrc)
-            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-            EGL14.eglDestroySurface(eglDisplay, pbuf)
-            ok
-        } catch (t: Throwable) {
-            Log.e(TAG, "tryInitGl(es3=$useEs3) error: ${t.message}")
-            false
-        }
-    }
-
-    private fun chooseConfig(renderableBit: Int, includeRecordable: Boolean): EGLConfig? {
-        val attribs = if (includeRecordable) {
-            intArrayOf(
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, renderableBit,
-                EGL_RECORDABLE_ANDROID, 1,
-                EGL14.EGL_NONE
-            )
-        } else {
-            intArrayOf(
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, renderableBit,
-                EGL14.EGL_NONE
-            )
-        }
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val num = IntArray(1)
-        return if (EGL14.eglChooseConfig(eglDisplay, attribs, 0, configs, 0, 1, num, 0) && num[0] > 0) {
-            configs[0]
-        } else null
     }
 
     private fun initProgram(vsSrc: String, fsSrc: String): Boolean {
@@ -325,6 +391,8 @@ class SaraviGlEngine {
         uMirrorXLoc = GLES20.glGetUniformLocation(program, "uMirrorX")
         uFlipYLoc = GLES20.glGetUniformLocation(program, "uFlipY")
         uCameraTexLoc = GLES20.glGetUniformLocation(program, "uCameraTex")
+        uMaskTexLoc = GLES20.glGetUniformLocation(program, "uMaskTex")
+        uHasAiMaskLoc = GLES20.glGetUniformLocation(program, "uHasAiMask")
         uTexelSizeLoc = GLES20.glGetUniformLocation(program, "uTexelSize")
         uStyleToneLoc = GLES20.glGetUniformLocation(program, "uStyleTone")
         uStyleColorLoc = GLES20.glGetUniformLocation(program, "uStyleColor")
@@ -336,23 +404,55 @@ class SaraviGlEngine {
         uFocusDistanceLoc = GLES20.glGetUniformLocation(program, "uFocusDistance")
         uFocusPointLoc = GLES20.glGetUniformLocation(program, "uFocusPoint")
         uFocusRadiiLoc = GLES20.glGetUniformLocation(program, "uFocusRadii")
+        uTapColorLoc = GLES20.glGetUniformLocation(program, "uTapColor")
+        uClaheBoostLoc = GLES20.glGetUniformLocation(program, "uClaheBoost")
         uPortraitLightLoc = GLES20.glGetUniformLocation(program, "uPortraitLight")
         uFocusPeakingLoc = GLES20.glGetUniformLocation(program, "uFocusPeaking")
+        uZebraEnabledLoc = GLES20.glGetUniformLocation(program, "uZebraEnabled")
         return true
     }
 
-    private fun initOesTexture() {
-        val tex = IntArray(1)
-        GLES20.glGenTextures(1, tex, 0)
+    private fun initTextures() {
+        val tex = IntArray(2)
+        GLES20.glGenTextures(2, tex, 0)
         oesTextureId = tex[0]
+        maskTextureId = tex[1]
+
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
+        // Initialize 1x1 dummy AI mask texture so sampler2D is always complete
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        val oneByte = ByteBuffer.allocateDirect(1).apply { put(0); position(0) }
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, 1, 1, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, oneByte)
+
         cameraSurfaceTexture = SurfaceTexture(oesTextureId).apply {
             setOnFrameAvailableListener({ st -> renderFrame(st) }, glHandler)
+        }
+    }
+
+    private fun uploadMaskIfDirty() {
+        if (!maskDirty) return
+        synchronized(maskLock) {
+            val bb = maskBuffer ?: return
+            if (maskWidth <= 0 || maskHeight <= 0) return
+            bb.position(0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
+                maskWidth, maskHeight, 0,
+                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, bb
+            )
+            maskDirty = false
         }
     }
 
@@ -362,6 +462,7 @@ class SaraviGlEngine {
             if (!EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) return
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
+            uploadMaskIfDirty()
 
             val s = renderState
             drawPass(previewWidth, previewHeight, s)
@@ -369,26 +470,35 @@ class SaraviGlEngine {
             onFrameRendered?.invoke()
 
             if (encoderEglSurface !== EGL14.EGL_NO_SURFACE) {
-                val baseTsNs = st.timestamp
-                if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
-                    drawPass(encoderWidth, encoderHeight, s)
-                    EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, baseTsNs)
-                    EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+                encoderFrameCounter++
+                val tl = timeLapseFactor.coerceIn(1, 10)
+                if (tl == 1 || (encoderFrameCounter % tl.toLong() == 0L)) {
+                    val rawTs = st.timestamp
+                    val baseTsNs = if (rawTs > lastEncoderPtsNs) rawTs else (lastEncoderPtsNs + 33_333_333L)
+                    val encodeState = s.copy(focusPeaking = false, zebraEnabled = false)
+                    if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
+                        drawPass(encoderWidth, encoderHeight, encodeState)
+                        EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, baseTsNs)
+                        EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+                        lastEncoderPtsNs = baseTsNs
 
-                    // Optional 60fps temporal pacing when sensor delivers 30fps
-                    if (pace60FpsEncoder) {
-                        glHandler.postDelayed({
-                            try {
-                                if (encoderEglSurface !== EGL14.EGL_NO_SURFACE &&
-                                    EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
-                                ) {
-                                    drawPass(encoderWidth, encoderHeight, renderState)
-                                    EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, baseTsNs + 16_666_666L)
-                                    EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+                        if (pace60FpsEncoder && tl == 1) {
+                            val halfStepPts = baseTsNs + 16_666_666L
+                            glHandler.postDelayed({
+                                try {
+                                    if (encoderEglSurface !== EGL14.EGL_NO_SURFACE &&
+                                        halfStepPts > lastEncoderPtsNs &&
+                                        EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
+                                    ) {
+                                        drawPass(encoderWidth, encoderHeight, renderState.copy(focusPeaking = false, zebraEnabled = false))
+                                        EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, halfStepPts)
+                                        EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+                                        lastEncoderPtsNs = halfStepPts
+                                    }
+                                } catch (_: Throwable) {
                                 }
-                            } catch (_: Throwable) {
-                            }
-                        }, 16L)
+                            }, 16L)
+                        }
                     }
                 }
             }
@@ -406,6 +516,11 @@ class SaraviGlEngine {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         if (uCameraTexLoc >= 0) GLES20.glUniform1i(uCameraTexLoc, 0)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
+        if (uMaskTexLoc >= 0) GLES20.glUniform1i(uMaskTexLoc, 1)
+        if (uHasAiMaskLoc >= 0) GLES20.glUniform1f(uHasAiMaskLoc, if (hasAiMask) 1f else 0f)
 
         if (uStMatrixLoc >= 0) GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
         if (uAspectScaleLoc >= 0) GLES20.glUniform2f(uAspectScaleLoc, s.aspectScaleX, s.aspectScaleY)
@@ -428,8 +543,11 @@ class SaraviGlEngine {
         if (uFocusDistanceLoc >= 0) GLES20.glUniform1f(uFocusDistanceLoc, s.focusDistance)
         if (uFocusPointLoc >= 0) GLES20.glUniform2f(uFocusPointLoc, s.focusX, 1f - s.focusY)
         if (uFocusRadiiLoc >= 0) GLES20.glUniform2f(uFocusRadiiLoc, s.focusRadiusX, s.focusRadiusY)
+        if (uTapColorLoc >= 0) GLES20.glUniform3f(uTapColorLoc, s.tapColorR, s.tapColorG, s.tapColorB)
+        if (uClaheBoostLoc >= 0) GLES20.glUniform1f(uClaheBoostLoc, s.claheBoost)
         if (uPortraitLightLoc >= 0) GLES20.glUniform1f(uPortraitLightLoc, s.portraitLight)
         if (uFocusPeakingLoc >= 0) GLES20.glUniform1f(uFocusPeakingLoc, if (s.focusPeaking) 1f else 0f)
+        if (uZebraEnabledLoc >= 0) GLES20.glUniform1f(uZebraEnabledLoc, if (s.zebraEnabled) 1f else 0f)
 
         GLES20.glEnableVertexAttribArray(aPositionLoc)
         GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
@@ -455,7 +573,7 @@ class SaraviGlEngine {
         return shader
     }
 
-    private fun destroyEglObjects() {
+    private fun destroyEglObjects(keepWindowSurface: Boolean = false) {
         try {
             cameraSurfaceTexture?.release()
             cameraSurfaceTexture = null
@@ -471,8 +589,10 @@ class SaraviGlEngine {
                 EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
                 previewEglSurface = EGL14.EGL_NO_SURFACE
             }
-            previewWindowSurface?.release()
-            previewWindowSurface = null
+            if (!keepWindowSurface) {
+                previewWindowSurface?.release()
+                previewWindowSurface = null
+            }
             if (eglContext !== EGL14.EGL_NO_CONTEXT) {
                 EGL14.eglDestroyContext(eglDisplay, eglContext)
                 eglContext = EGL14.EGL_NO_CONTEXT
@@ -487,7 +607,7 @@ class SaraviGlEngine {
 
     fun release() {
         glHandler.post {
-            destroyEglObjects()
+            destroyEglObjects(keepWindowSurface = false)
             initialized.set(false)
             glThread.quitSafely()
         }

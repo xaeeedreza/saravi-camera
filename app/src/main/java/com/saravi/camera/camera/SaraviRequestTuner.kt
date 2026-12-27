@@ -12,16 +12,16 @@ import com.saravi.camera.core.CaptureMode
 import com.saravi.camera.core.FlashMode
 import com.saravi.camera.core.FocusPlaneMode
 import com.saravi.camera.core.SaraviQuirks
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Root replacement for CameraX's CaptureRequestConfig / ExposureControl / ZoomControl.
- * v2.0.0:
+ * Root replacement for CameraX's CaptureRequestConfig / ExposureControl / ZoomControl (v3.0.0):
  *  - Double-locks hardware zoom <= SaraviQuirks.maxSafeHardwareZoom (2.0f) preventing Galaxy A07 >5x reboot!
- *  - Adds anti-banding (50Hz/60Hz), hardware manual focus pull (LENS_FOCUS_DISTANCE) when supported,
- *    and 60fps range selection when exposed by the sensor.
+ *  - Respects afLockActive so repeating requests NEVER clobber Samsung/MediaTek LIMITED tap-focus lock.
+ *  - Supports 24/30/60 fps targets, 50/60Hz anti-banding, hardware manual focus distance, & PRO ISO/Shutter.
  */
 object SaraviRequestTuner {
 
@@ -41,10 +41,11 @@ object SaraviRequestTuner {
         val evCompIndex: Int = 0,
         val isLogFlat: Boolean = false,
         val actionMode: Boolean = false,
-        val prefer60Fps: Boolean = true,
+        val targetFps: Int = 60,
         val antiBanding50Hz: Boolean = true,
         val focusPlaneMode: FocusPlaneMode = FocusPlaneMode.AUTO_SUBJECT,
         val focusDistanceNorm: Float = 0.35f,
+        val afLockActive: Boolean = false,
         val manualIso: Int? = null,
         val manualExposureNs: Long? = null,
         val meteringRect: MeteringRectangle? = null,
@@ -92,7 +93,7 @@ object SaraviRequestTuner {
             }
         }
 
-        // 3. Hardware Tonemap Curve ONLY on FULL/LEVEL_3 (GPU shader applies Canon/Log curves on LIMITED)
+        // 3. Hardware Tonemap Curve ONLY on FULL/LEVEL_3
         if (isFullOrLevel3) {
             safeSet {
                 val tonemapModes = characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
@@ -105,7 +106,7 @@ object SaraviRequestTuner {
             }
         }
 
-        // 4. Anti-banding (50Hz/60Hz durability against LED flicker)
+        // 4. Anti-banding (50Hz/60Hz)
         safeSet {
             val abModes = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
             if (abModes != null) {
@@ -174,7 +175,7 @@ object SaraviRequestTuner {
             }
         }
 
-        // 8. Focus Mode — real hardware Near/Far focus distance when supported, else continuous AF + GPU dual-plane
+        // 8. Focus Mode — Respects tap-focus lock (afLockActive), hardware manual focus, and continuous AF
         safeSet {
             val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
             if (afModes != null) {
@@ -183,9 +184,10 @@ object SaraviRequestTuner {
                     afModes.contains(CaptureRequest.CONTROL_AF_MODE_OFF)
                 if (wantManualFocus) {
                     builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                    // In Camera2 diopters: minFocusDistance = nearest macro, 0.0f = infinity
                     val diopters = (1.0f - tuning.focusDistanceNorm.coerceIn(0f, 1f)) * sensor.minFocusDistance
                     builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
+                } else if (tuning.afLockActive && afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 } else {
                     val preferredAf = if (isVideoMode) {
                         CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -202,14 +204,18 @@ object SaraviRequestTuner {
             }
         }
 
-        // 9. Exposure / Flash / Manual Pro
+        // 9. Exposure / Flash / Manual Pro ISO & Shutter
         safeSet {
             if (tuning.mode == CaptureMode.PRO && sensor.supportsManualSensor &&
                 tuning.manualIso != null && tuning.manualExposureNs != null
             ) {
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                builder.set(CaptureRequest.SENSOR_SENSITIVITY, tuning.manualIso)
-                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, tuning.manualExposureNs)
+                val isoR = sensor.isoRange
+                val expR = sensor.exposureTimeRangeNs
+                val isoVal = if (isoR != null) tuning.manualIso.coerceIn(isoR.lower, isoR.upper) else tuning.manualIso
+                val expVal = if (expR != null) tuning.manualExposureNs.coerceIn(expR.lower, expR.upper) else tuning.manualExposureNs
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expVal)
             } else {
                 val aeModes = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
                 val aeMode = when {
@@ -242,6 +248,7 @@ object SaraviRequestTuner {
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, tuning.lockAeAwb)
         }
 
+        // Always pair AF + AE metering rectangles on Samsung/MediaTek LIMITED HAL
         tuning.meteringRect?.let { rect ->
             safeSet {
                 val maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
@@ -251,13 +258,19 @@ object SaraviRequestTuner {
             }
         }
 
-        // 10. Prefer 60fps range in video modes when supported
+        // 10. Target FPS (24 / 30 / 60) in video modes
         if (isVideoMode) {
             safeSet {
                 val available = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                val target = if (tuning.prefer60Fps && sensor.fps60Range != null) sensor.fps60Range else sensor.maxFpsRange
-                if (available != null && target != null && available.contains(target)) {
-                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, target)
+                if (!available.isNullOrEmpty()) {
+                    val chosen = when {
+                        tuning.targetFps >= 60 && sensor.fps60Range != null -> sensor.fps60Range
+                        tuning.targetFps <= 24 -> available.minByOrNull { abs(it.upper - 24) * 10 + abs(it.lower - 24) }
+                        else -> sensor.maxFpsRange
+                    }
+                    if (chosen != null && available.contains(chosen)) {
+                        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosen)
+                    }
                 }
             }
         }

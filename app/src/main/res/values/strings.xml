@@ -9,7 +9,7 @@
     <string name="mode_night">NIGHT</string>
     <string name="permission_needed">Camera and microphone access are required for Saravi.</string>
     <string name="grant_permission">Grant Access</string>
-    <string name="inspector_title">Saravi Optical &amp; Durability Probe</string>
+    <string name="inspector_title">Saravi v3.0 Optical &amp; Extensions Probe</string>
     <string name="styles_title">Canon R5 II &amp; Styles</string>
     <string name="reset_style">Reset</string>
     <string name="lens_rear">Rear</string>
@@ -24,4 +24,7 @@
     <string name="gallery_delete">Delete</string>
     <string name="low_storage_warning">Low storage (&lt;250 MB free)</string>
     <string name="thermal_throttle_warning">Thermal guard active (&gt;43°C)</string>
+    <string name="burst_complete">Burst 5x saved</string>
+    <string name="dng_saved">RAW DNG saved</string>
+    <string name="focus_locked">AF/AE Locked</string>
 </resources>

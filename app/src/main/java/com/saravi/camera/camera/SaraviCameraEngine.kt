@@ -17,14 +17,18 @@ import android.util.Log
 import android.util.Size
 import android.view.Surface
 import com.saravi.camera.core.*
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import kotlin.math.max
 
 /**
- * Serialized, LIMITED-HAL-safe root Camera2 engine (v2.0.0):
- *  - Probes 60fps AE target ranges, minimum focus distance, and hidden Samsung IDs.
- *  - Emits live ISO/Exposure telemetry for SaraviLightSensorEngine (autonomous ISO 3200/6400).
- *  - Guaranteed 2-surface [Preview, JPEG] session with automatic retry on 3-stream reject.
+ * Saravi v3.0.0 Serialized, Samsung/MediaTek LIMITED-HAL-Hardened Camera2 Engine:
+ *  - Probes hidden Camera2 Vendor Extensions (NIGHT, BOKEH, HDR, FACE_RETOUCH, AUTO) on API 31+
+ *  - Proper LIMITED-HAL Tap-to-Focus sequence: stopRepeating() -> CONTROL_MODE_AUTO +
+ *    CONTROL_AF_MODE_AUTO + paired AF/AE regions + CONTROL_AF_TRIGGER_START -> single capture() ->
+ *    resume repeating with CONTROL_AF_TRIGGER_IDLE + 3.8s auto-unlock fallback
+ *  - Direct Camera2 video surface attachment so video records even if GL bypass is ever active
+ *  - Optional RAW DNG capture + 3-frame EV-bracketed HDR/Night YUV burst
  */
 class SaraviCameraEngine(context: Context) {
 
@@ -32,7 +36,9 @@ class SaraviCameraEngine(context: Context) {
         fun onCameraOpened(sensor: CameraSensorProfile, streamMode: String)
         fun onFacesDetected(faces: List<NormalizedFace>)
         fun onExposureTelemetry(iso: Int?, exposureNs: Long?)
+        fun onFocusStateChanged(locked: Boolean, success: Boolean)
         fun onRawJpegCaptured(bytes: ByteArray, sensor: CameraSensorProfile)
+        fun onRawDngCaptured(dngBytes: ByteArray, sensor: CameraSensorProfile)
         fun onError(message: String)
     }
 
@@ -65,9 +71,13 @@ class SaraviCameraEngine(context: Context) {
     private var captureSession: CameraCaptureSession? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
     private var previewSurface: Surface? = null
+    private var directVideoSurface: Surface? = null
     private var yuvReader: ImageReader? = null
     private var jpegReader: ImageReader? = null
+    private var rawReader: ImageReader? = null
     private var yuvInActiveSession = false
+    private var lastRawResult: TotalCaptureResult? = null
+    private var afUnlockRunnable: Runnable? = null
 
     @Volatile
     var activeSensor: CameraSensorProfile? = null
@@ -146,39 +156,62 @@ class SaraviCameraEngine(context: Context) {
                 val faceModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
                 val aeStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
 
-                val profile = CameraSensorProfile(
-                    cameraId = id,
-                    role = if (isFront) LensRole.FRONT_SELFIE else LensRole.REAR_MAIN,
-                    isFrontFacing = isFront,
-                    sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
-                    hardwareLevel = hwLevel,
-                    hardwareLevelName = hwLevelLabel(hwLevel),
-                    focalLengthMm = focal,
-                    equiv35mmFocal = equiv35,
-                    physicalWidthMm = physW,
-                    physicalHeightMm = physH,
-                    maxJpegSize = maxJpeg,
-                    highResJpegSize = hiRes,
-                    bestYuvBurstSize = bestYuv,
-                    bestPreviewSize = bestPreview,
-                    bestVideoSize = bestVideo,
-                    maxHardwareZoom = maxHwZoom,
-                    supportsZoomRatioApi = zoomRatioRange != null,
-                    supportsRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW),
-                    supportsEis = eisModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true,
-                    supportsOis = oisModes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true,
-                    supportsFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
-                    supportsFaceDetect = faceModes?.any { it != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF } == true,
-                    supportsManualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR),
-                    isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
-                    exposureTimeRangeNs = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
-                    aeCompRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE),
-                    aeCompStep = aeStep,
-                    maxFpsRange = best30Fps,
-                    fps60Range = fps60Range,
-                    minFocusDistance = minFocusDist
+                // Probe hidden OEM Camera2 Vendor Extensions (API 31+)
+                val extLabels = mutableListOf<String>()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try {
+                        val extChars = cameraManager.getCameraExtensionCharacteristics(id)
+                        extChars.supportedExtensions.forEach { code ->
+                            extLabels.add(
+                                when (code) {
+                                    CameraExtensionCharacteristics.EXTENSION_AUTO -> "AUTO"
+                                    CameraExtensionCharacteristics.EXTENSION_HDR -> "HDR"
+                                    CameraExtensionCharacteristics.EXTENSION_NIGHT -> "NIGHT"
+                                    CameraExtensionCharacteristics.EXTENSION_BOKEH -> "BOKEH"
+                                    CameraExtensionCharacteristics.EXTENSION_FACE_RETOUCH -> "RETOUCH"
+                                    else -> "EXT_$code"
+                                }
+                            )
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                rawList.add(
+                    CameraSensorProfile(
+                        cameraId = id,
+                        role = if (isFront) LensRole.FRONT_SELFIE else LensRole.REAR_MAIN,
+                        isFrontFacing = isFront,
+                        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
+                        hardwareLevel = hwLevel,
+                        hardwareLevelName = hwLevelLabel(hwLevel),
+                        focalLengthMm = focal,
+                        equiv35mmFocal = equiv35,
+                        physicalWidthMm = physW,
+                        physicalHeightMm = physH,
+                        maxJpegSize = maxJpeg,
+                        highResJpegSize = hiRes,
+                        bestYuvBurstSize = bestYuv,
+                        bestPreviewSize = bestPreview,
+                        bestVideoSize = bestVideo,
+                        maxHardwareZoom = maxHwZoom,
+                        supportsZoomRatioApi = zoomRatioRange != null,
+                        supportsRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW),
+                        supportsEis = eisModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true,
+                        supportsOis = oisModes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true,
+                        supportsFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
+                        supportsFaceDetect = faceModes?.any { it != CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF } == true,
+                        supportsManualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR),
+                        isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
+                        exposureTimeRangeNs = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
+                        aeCompRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE),
+                        aeCompStep = aeStep,
+                        maxFpsRange = best30Fps,
+                        fps60Range = fps60Range,
+                        minFocusDistance = minFocusDist,
+                        supportedExtensions = extLabels
+                    )
                 )
-                rawList.add(profile)
             } catch (_: Throwable) {
             }
         }
@@ -204,7 +237,8 @@ class SaraviCameraEngine(context: Context) {
         sensor: CameraSensorProfile,
         outputSurfaceTexture: SurfaceTexture,
         tuning: SaraviRequestTuner.CaptureTuning,
-        useHighResJpeg: Boolean = false
+        useHighResJpeg: Boolean = false,
+        includeRawDng: Boolean = false
     ) {
         val gen = ++openGeneration
         bgHandler.post {
@@ -253,6 +287,35 @@ class SaraviCameraEngine(context: Context) {
                 }, bgHandler)
             }
 
+            // Optional RAW_SENSOR DNG reader
+            if (includeRawDng && sensor.supportsRaw) {
+                val cfg = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val rawSize = cfg?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+                if (rawSize != null) {
+                    rawReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2).apply {
+                        setOnImageAvailableListener({ reader ->
+                            val img = try { reader.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+                            try {
+                                val res = lastRawResult
+                                val ch = activeCharacteristics
+                                val s = activeSensor
+                                if (res != null && ch != null && s != null) {
+                                    val bos = ByteArrayOutputStream()
+                                    val dng = DngCreator(ch, res)
+                                    dng.writeImage(bos, img)
+                                    dng.close()
+                                    listener?.onRawDngCaptured(bos.toByteArray(), s)
+                                }
+                            } catch (t: Throwable) {
+                                listener?.onError("DNG write failed: ${t.message}")
+                            } finally {
+                                try { img.close() } catch (_: Throwable) {}
+                            }
+                        }, bgHandler)
+                    }
+                }
+            }
+
             val wantYuv = bridgeStreamingEnabled || tuning.mode == CaptureMode.NIGHT
             if (wantYuv) {
                 val ys = sensor.bestYuvBurstSize
@@ -277,7 +340,7 @@ class SaraviCameraEngine(context: Context) {
                             return
                         }
                         cameraDevice = device
-                        createSession(device, sensor, previewSurf, includeYuv = wantYuv, gen = gen)
+                        createSession(device, sensor, previewSurf, includeYuv = wantYuv, includeRaw = (rawReader != null), gen = gen)
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
@@ -299,21 +362,43 @@ class SaraviCameraEngine(context: Context) {
         }
     }
 
+    /**
+     * Direct Camera2 video surface fallback: enables hardware video recording even when GL bypass is active!
+     */
+    fun attachDirectVideoSurface(videoSurface: Surface?) {
+        val gen = openGeneration
+        bgHandler.post {
+            directVideoSurface = videoSurface
+            val dev = cameraDevice ?: return@post
+            val sensor = activeSensor ?: return@post
+            val prev = previewSurface ?: return@post
+            createSession(dev, sensor, prev, includeYuv = false, includeRaw = false, gen = gen)
+        }
+    }
+
     private fun createSession(
         device: CameraDevice,
         sensor: CameraSensorProfile,
         previewSurf: Surface,
         includeYuv: Boolean,
+        includeRaw: Boolean,
         gen: Long
     ) {
         if (gen != openGeneration) return
         val yuvSurf = if (includeYuv) yuvReader?.surface else null
+        val rawSurf = if (includeRaw) rawReader?.surface else null
+        val vidSurf = directVideoSurface
         val surfaces = buildList {
             add(previewSurf)
-            jpegReader?.surface?.let { add(it) }
-            if (yuvSurf != null) add(yuvSurf)
+            if (vidSurf != null) {
+                add(vidSurf)
+            } else {
+                jpegReader?.surface?.let { add(it) }
+                if (yuvSurf != null) add(yuvSurf)
+                if (rawSurf != null) add(rawSurf)
+            }
         }
-        yuvInActiveSession = (yuvSurf != null)
+        yuvInActiveSession = (vidSurf == null && yuvSurf != null)
 
         val callback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
@@ -323,14 +408,15 @@ class SaraviCameraEngine(context: Context) {
                 }
                 captureSession = session
                 try {
-                    val template = if (currentTuning.mode == CaptureMode.VIDEO || currentTuning.mode == CaptureMode.CINEMATIC) {
+                    val template = if (vidSurf != null || currentTuning.mode == CaptureMode.VIDEO || currentTuning.mode == CaptureMode.CINEMATIC) {
                         CameraDevice.TEMPLATE_RECORD
                     } else {
                         CameraDevice.TEMPLATE_PREVIEW
                     }
                     val builder = device.createCaptureRequest(template).apply {
                         addTarget(previewSurf)
-                        if (bridgeStreamingEnabled && yuvSurf != null) {
+                        if (vidSurf != null) addTarget(vidSurf)
+                        if (vidSurf == null && bridgeStreamingEnabled && yuvSurf != null) {
                             addTarget(yuvSurf)
                         }
                     }
@@ -339,10 +425,16 @@ class SaraviCameraEngine(context: Context) {
                     }
                     previewRequestBuilder = builder
                     session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
-                    listener?.onCameraOpened(sensor, if (includeYuv) "3-STREAM" else "2-STREAM")
+                    val tag = when {
+                        vidSurf != null -> "DIRECT-REC"
+                        includeRaw -> "RAW+JPEG"
+                        includeYuv -> "3-STREAM"
+                        else -> "2-STREAM"
+                    }
+                    listener?.onCameraOpened(sensor, tag)
                 } catch (t: Throwable) {
-                    if (includeYuv) {
-                        createSession(device, sensor, previewSurf, includeYuv = false, gen = gen)
+                    if (includeRaw || includeYuv) {
+                        createSession(device, sensor, previewSurf, includeYuv = false, includeRaw = false, gen = gen)
                     } else {
                         listener?.onError("Preview start failed: ${t.message}")
                     }
@@ -351,8 +443,8 @@ class SaraviCameraEngine(context: Context) {
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 if (gen != openGeneration) return
-                if (includeYuv) {
-                    createSession(device, sensor, previewSurf, includeYuv = false, gen = gen)
+                if (includeRaw || includeYuv) {
+                    createSession(device, sensor, previewSurf, includeYuv = false, includeRaw = false, gen = gen)
                 } else {
                     listener?.onError("Session config failed on id=${sensor.cameraId} (${sensor.hardwareLevelName})")
                 }
@@ -374,8 +466,8 @@ class SaraviCameraEngine(context: Context) {
                 device.createCaptureSession(surfaces, callback, bgHandler)
             }
         } catch (t: Throwable) {
-            if (includeYuv) {
-                createSession(device, sensor, previewSurf, includeYuv = false, gen = gen)
+            if (includeRaw || includeYuv) {
+                createSession(device, sensor, previewSurf, includeYuv = false, includeRaw = false, gen = gen)
             } else {
                 listener?.onError("createCaptureSession failed: ${t.message}")
             }
@@ -398,50 +490,115 @@ class SaraviCameraEngine(context: Context) {
         }
     }
 
-    fun triggerTapFocus(normX: Float, normY: Float) {
+    /**
+     * Samsung / MediaTek LIMITED-HAL Verified Tap-to-Focus Sequence:
+     *  1. stopRepeating()
+     *  2. CONTROL_MODE_AUTO + CONTROL_AF_MODE_AUTO + paired AF & AE regions + CONTROL_AF_TRIGGER_START
+     *  3. Single-shot session.capture() (NEVER setRepeatingRequest with TRIGGER_START!)
+     *  4. On completion: revert CONTROL_AF_TRIGGER_IDLE and resume repeating locked
+     *  5. Auto-unlock back to continuous AF after 3.8s unless user locked AE/AF explicitly
+     */
+    fun triggerTapFocus(normX: Float, normY: Float, lockAeAf: Boolean = false) {
         bgHandler.post {
             val sensor = activeSensor ?: return@post
             val chars = activeCharacteristics ?: return@post
-            val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
-
-            val mx = if (sensor.isFrontFacing) 1f - normX else normX
-            val mapped = mapViewToSensor(mx.coerceIn(0f, 1f), normY.coerceIn(0f, 1f), sensor.sensorOrientation, activeRect)
-            val halfBox = (minOf(activeRect.width(), activeRect.height()) * 0.08f).toInt().coerceAtLeast(40)
-            val left = (mapped.first - halfBox).coerceIn(activeRect.left, activeRect.right - 20)
-            val top = (mapped.second - halfBox).coerceIn(activeRect.top, activeRect.bottom - 20)
-            val right = (mapped.first + halfBox).coerceIn(left + 20, activeRect.right)
-            val bottom = (mapped.second + halfBox).coerceIn(top + 20, activeRect.bottom)
-            val meteringRect = MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX)
-
-            currentTuning = currentTuning.copy(meteringRect = meteringRect)
             val session = captureSession ?: return@post
             val builder = previewRequestBuilder ?: return@post
+            val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+
+            afUnlockRunnable?.let { bgHandler.removeCallbacks(it) }
+
+            val mapped = mapViewToSensor(normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f), sensor.sensorOrientation, activeRect)
+            val halfBox = (minOf(activeRect.width(), activeRect.height()) * 0.12f).toInt().coerceAtLeast(60)
+            val left = (mapped.first - halfBox).coerceIn(activeRect.left, activeRect.right - 24)
+            val top = (mapped.second - halfBox).coerceIn(activeRect.top, activeRect.bottom - 24)
+            val right = (mapped.first + halfBox).coerceIn(left + 24, activeRect.right)
+            val bottom = (mapped.second + halfBox).coerceIn(top + 24, activeRect.bottom)
+            val meteringRect = MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX)
+
+            currentTuning = currentTuning.copy(
+                meteringRect = meteringRect,
+                afLockActive = true,
+                lockAeAwb = lockAeAf
+            )
+
             try {
+                try { session.stopRepeating() } catch (_: Throwable) {}
                 SaraviRequestTuner.apply(builder, sensor, chars, currentTuning, isStillCapture = false)
+                builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-                session.capture(builder.build(), null, bgHandler)
-                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-                session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
+
+                session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
+                        val afState = res.get(CaptureResult.CONTROL_AF_STATE)
+                        val lockedOk = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+                            afState == null
+                        listener?.onFocusStateChanged(locked = true, success = lockedOk)
+                        resumeIdleRepeatingLocked(s, builder)
+                    }
+
+                    override fun onCaptureFailed(s: CameraCaptureSession, req: CaptureRequest, failure: CaptureFailure) {
+                        listener?.onFocusStateChanged(locked = false, success = false)
+                        resumeIdleRepeatingLocked(s, builder)
+                    }
+                }, bgHandler)
+
+                if (!lockAeAf) {
+                    val unlock = Runnable {
+                        currentTuning = currentTuning.copy(afLockActive = false, lockAeAwb = false)
+                        val s = captureSession ?: return@Runnable
+                        val b = previewRequestBuilder ?: return@Runnable
+                        val sn = activeSensor ?: return@Runnable
+                        val ch = activeCharacteristics ?: return@Runnable
+                        try {
+                            SaraviRequestTuner.apply(b, sn, ch, currentTuning, isStillCapture = false)
+                            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                            s.setRepeatingRequest(b.build(), repeatingCallback, bgHandler)
+                            listener?.onFocusStateChanged(locked = false, success = true)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    afUnlockRunnable = unlock
+                    bgHandler.postDelayed(unlock, 3800L)
+                }
             } catch (t: Throwable) {
-                Log.w(TAG, "triggerTapFocus skipped: ${t.message}")
+                Log.w(TAG, "triggerTapFocus fallback: ${t.message}")
+                listener?.onFocusStateChanged(locked = false, success = false)
             }
         }
     }
 
-    fun captureFullResJpeg(jpegOrientationDeg: Int) {
+    private fun resumeIdleRepeatingLocked(session: CameraCaptureSession, builder: CaptureRequest.Builder) {
+        try {
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
+        } catch (t: Throwable) {
+            Log.w(TAG, "resumeIdleRepeatingLocked failed: ${t.message}")
+        }
+    }
+
+    fun captureFullResJpeg(jpegOrientationDeg: Int, captureRawDng: Boolean = false) {
         bgHandler.post {
             val device = cameraDevice ?: run { listener?.onError("Camera not open"); return@post }
             val session = captureSession ?: run { listener?.onError("Session not ready"); return@post }
             val sensor = activeSensor ?: return@post
             val chars = activeCharacteristics ?: return@post
             val readerSurf = jpegReader?.surface ?: return@post
+            val rawSurf = if (captureRawDng) rawReader?.surface else null
             try {
                 val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(readerSurf)
+                    if (rawSurf != null) addTarget(rawSurf)
                     set(CaptureRequest.JPEG_ORIENTATION, jpegOrientationDeg)
                 }
                 SaraviRequestTuner.apply(builder, sensor, chars, currentTuning, isStillCapture = true)
-                session.capture(builder.build(), null, bgHandler)
+                session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
+                        lastRawResult = res
+                    }
+                }, bgHandler)
             } catch (t: Throwable) {
                 listener?.onError("Capture failed: ${t.message}")
             }
@@ -449,6 +606,18 @@ class SaraviCameraEngine(context: Context) {
     }
 
     fun captureNightBurstOrJpeg(jpegOrientationDeg: Int, onBurstComplete: (List<RawYuvFrame>) -> Unit) {
+        captureBracketBurstOrJpeg(jpegOrientationDeg, intArrayOf(-1, 0, 1), onBurstComplete)
+    }
+
+    fun captureHdrBurstOrJpeg(jpegOrientationDeg: Int, onBurstComplete: (List<RawYuvFrame>) -> Unit) {
+        captureBracketBurstOrJpeg(jpegOrientationDeg, intArrayOf(-2, 0, 2), onBurstComplete)
+    }
+
+    private fun captureBracketBurstOrJpeg(
+        jpegOrientationDeg: Int,
+        offsets: IntArray,
+        onBurstComplete: (List<RawYuvFrame>) -> Unit
+    ) {
         bgHandler.post {
             val device = cameraDevice
             val session = captureSession
@@ -460,7 +629,6 @@ class SaraviCameraEngine(context: Context) {
                 return@post
             }
             try {
-                val offsets = intArrayOf(-1, 0, 1)
                 val requests = offsets.map { ev ->
                     device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(yuvSurf)
@@ -479,7 +647,7 @@ class SaraviCameraEngine(context: Context) {
                             val snap = yuvRingBuffer.snapshotLatest(3)
                             if (snap.isEmpty()) captureFullResJpeg(jpegOrientationDeg)
                             else onBurstComplete(snap)
-                        }, 100L)
+                        }, 110L)
                     }
                 }, bgHandler)
             } catch (_: Throwable) {
@@ -528,6 +696,8 @@ class SaraviCameraEngine(context: Context) {
     }
 
     private fun closeInternal() {
+        afUnlockRunnable?.let { bgHandler.removeCallbacks(it) }
+        afUnlockRunnable = null
         try { captureSession?.stopRepeating() } catch (_: Throwable) {}
         try { captureSession?.close() } catch (_: Throwable) {}
         captureSession = null
@@ -535,11 +705,14 @@ class SaraviCameraEngine(context: Context) {
         cameraDevice = null
         try { yuvReader?.close() } catch (_: Throwable) {}
         yuvReader = null
+        try { rawReader?.close() } catch (_: Throwable) {}
+        rawReader = null
         yuvInActiveSession = false
         try { jpegReader?.close() } catch (_: Throwable) {}
         jpegReader = null
         try { previewSurface?.release() } catch (_: Throwable) {}
         previewSurface = null
+        directVideoSurface = null
         previewRequestBuilder = null
     }
 

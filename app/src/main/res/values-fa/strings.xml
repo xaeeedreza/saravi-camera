@@ -9,7 +9,7 @@
     <string name="mode_night">شب</string>
     <string name="permission_needed">برای اجرای ساروی، دسترسی به دوربین و میکروفون لازم است.</string>
     <string name="grant_permission">اعطای دسترسی</string>
-    <string name="inspector_title">گزارش نوری و دوام ساروی</string>
+    <string name="inspector_title">گزارش نوری و اکستنشن ساروی ۳</string>
     <string name="styles_title">Canon R5 II و سبک‌ها</string>
     <string name="reset_style">بازنشانی</string>
     <string name="lens_rear">پشت</string>
@@ -24,4 +24,7 @@
     <string name="gallery_delete">حذف</string>
     <string name="low_storage_warning">فضای ذخیره کم است (کمتر از ۲۵۰ مگابایت)</string>
     <string name="thermal_throttle_warning">محافظ حرارتی فعال شد (بالای ۴۳ درجه)</string>
+    <string name="burst_complete">پنج عکس پیاپی ذخیره شد</string>
+    <string name="dng_saved">فایل خام DNG ذخیره شد</string>
+    <string name="focus_locked">فوکوس و نور قفل شد</string>
 </resources>

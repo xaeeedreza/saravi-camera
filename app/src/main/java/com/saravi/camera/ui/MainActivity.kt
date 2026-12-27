@@ -1,11 +1,17 @@
 package com.saravi.camera.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.media.MediaActionSound
 import android.os.Build
 import android.os.Bundle
@@ -36,16 +42,18 @@ import com.saravi.camera.databinding.ActivityMainBinding
 import com.saravi.camera.graphics.ActionStabilizer
 import com.saravi.camera.graphics.CinematicFocusEngine
 import com.saravi.camera.graphics.SaraviGlEngine
+import com.saravi.camera.graphics.SaraviSegmenter
 import com.saravi.camera.media.SaraviBridgeServer
 import com.saravi.camera.media.SaraviMediaStore
 import com.saravi.camera.media.SaraviVideoRecorder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
+class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEventListener {
 
     private enum class VolumeControlRole(val label: String) {
         ZOOM("V:Z"),
@@ -58,11 +66,15 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
     private lateinit var cameraEngine: SaraviCameraEngine
     private val glEngine = SaraviGlEngine()
     private val focusEngine = CinematicFocusEngine()
+    private val segmenter = SaraviSegmenter()
     private lateinit var actionStabilizer: ActionStabilizer
     private lateinit var lightSensorEngine: SaraviLightSensorEngine
     private lateinit var durabilityGuard: SaraviDurabilityGuard
     private lateinit var videoRecorder: SaraviVideoRecorder
     private lateinit var bridgeServer: SaraviBridgeServer
+    private lateinit var sensorManager: SensorManager
+    private var accelSensor: Sensor? = null
+
     private val processingExecutor = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
     private val actionSound = MediaActionSound()
@@ -72,9 +84,19 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
     private var currentMode = CaptureMode.PHOTO
     private var flashMode = FlashMode.OFF
     private var useHighResRaw50Mp = false
+    private var captureRawDng = false
+    private var hdrEnabled = false
     private var actionModeEnabled = false
     private var focusPeakingEnabled = false
+    private var zebraEnabled = false
+    private var histogramEnabled = false
+    private var gridMode = GridOverlayMode.OFF
+    private var timerMode = TimerMode.OFF
+    private var fpsMode = VideoFpsMode.FPS_60
+    private var speedMode = VideoSpeedMode.NORMAL_1X
+    private var aeAfLocked = false
     private var isRecording = false
+    private var isDirectRecording = false
     private var recordStartMs = 0L
     private var activeStreamMode = "INIT"
     private var activeGlTag = "GLES"
@@ -82,27 +104,37 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
 
     private var mirrorEnabled = false
     private var flipVerticalEnabled = false
-    private var prefer60Fps = true
     private var antiBanding50Hz = true
     private var currentUiZoom = 1.0f
     private var denoiseStrength = SaraviQuirks.activeProfile.defaultDenoiseStrength
     private var currentEvIndex = 0
+    private var manualIso: Int? = null
+    private var manualExposureNs: Long? = null
     private var currentStylePreset = StylePreset.STANDARD
     private var styleTone = 0.0f
     private var styleColor = 0.0f
     private var styleWarmth = 0.0f
     private var volumeRole = VolumeControlRole.ZOOM
 
+    private var tapColorR = 0.5f
+    private var tapColorG = 0.5f
+    private var tapColorB = 0.5f
+    private var latestAiMask: ByteArray? = null
+    private var latestAiMaskW = 0
+    private var latestAiMaskH = 0
     private var latestFaces: List<SaraviCameraEngine.NormalizedFace> = emptyList()
     private var viewSurfaceTexture: SurfaceTexture? = null
     private var viewWidth = 0
     private var viewHeight = 0
     private var lastTapMs = 0L
     private var lastWatchdogCheckMs = 0L
+    private var lastAuxSampleMs = 0L
+    private var burstRemaining = 0
     private var baseStatusTopMargin = 0
     private val startTimeMs = System.currentTimeMillis()
 
     private val openRunnable = Runnable { performOpenActiveCamera() }
+    private val hideTapBlurRunnable = Runnable { binding.tapBlurRow.visibility = View.GONE }
 
     private val renderSyncRunnable = object : Runnable {
         override fun run() {
@@ -114,13 +146,15 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             val (ax, ay) = computeAspectCrop(activeSensor, viewWidth, viewHeight)
             val wantsBokeh = currentMode == CaptureMode.CINEMATIC ||
                 currentMode == CaptureMode.PORTRAIT ||
-                focusEngine.focusPlaneMode != FocusPlaneMode.AUTO_SUBJECT
-            val rawBokeh = if (wantsBokeh) focusEngine.bokehStrength else 0f
+                focusEngine.focusPlaneMode != FocusPlaneMode.AUTO_SUBJECT ||
+                binding.apertureBar.visibility == View.VISIBLE
+            val rawBokeh = if (wantsBokeh && focusEngine.apertureF < 15.5f) focusEngine.bokehStrength else 0f
             val effectiveBokeh = if (durabilityGuard.isThermalThrottled) rawBokeh * 0.5f else rawBokeh
             val portraitLight = if (currentMode == CaptureMode.PORTRAIT) 0.85f else 0f
             val effectiveMirror = isFrontFacing xor mirrorEnabled
             val opticalTime = ((System.currentTimeMillis() - startTimeMs) % 60_000L) / 1000f
 
+            glEngine.timeLapseFactor = speedMode.factor
             glEngine.renderState = SaraviGlEngine.RenderState(
                 aspectScaleX = ax,
                 aspectScaleY = ay,
@@ -145,12 +179,43 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                 focusY = focusEngine.currentY,
                 focusRadiusX = focusEngine.radiusX,
                 focusRadiusY = focusEngine.radiusY,
+                tapColorR = tapColorR,
+                tapColorG = tapColorG,
+                tapColorB = tapColorB,
+                claheBoost = 0.35f,
                 portraitLight = portraitLight,
-                focusPeaking = focusPeakingEnabled && currentMode == CaptureMode.PRO
+                focusPeaking = focusPeakingEnabled,
+                zebraEnabled = zebraEnabled
             )
 
-            // Watchdog auto-recovery if preview stalls > 4.2s while app is active
             val now = System.currentTimeMillis()
+            // Periodic ~5 Hz AI segmentation mask + live histogram sample (non-blocking)
+            if (now - lastAuxSampleMs > 200L && (effectiveBokeh > 0.04f || histogramEnabled)) {
+                lastAuxSampleMs = now
+                if (binding.viewfinderTexture.isAvailable) {
+                    val sampleBmp = try { binding.viewfinderTexture.getBitmap(160, 120) } catch (_: Throwable) { null }
+                    if (sampleBmp != null) {
+                        if (histogramEnabled) {
+                            val bins = computeHistogram64(sampleBmp)
+                            binding.histogramView.updateBins(bins)
+                        }
+                        if (effectiveBokeh > 0.04f && segmenter.isAvailable) {
+                            segmenter.processBitmapAsync(sampleBmp) { mask, mw, mh ->
+                                latestAiMask = mask
+                                latestAiMaskW = mw
+                                latestAiMaskH = mh
+                                glEngine.updateAiMask(mask, mw, mh)
+                                try { sampleBmp.recycle() } catch (_: Throwable) {}
+                            }
+                        } else {
+                            try { sampleBmp.recycle() } catch (_: Throwable) {}
+                        }
+                    }
+                }
+            } else if (effectiveBokeh <= 0.04f) {
+                glEngine.clearAiMask()
+            }
+
             if (now - lastWatchdogCheckMs > 1800L) {
                 lastWatchdogCheckMs = now
                 if (hasCameraPermission() && activeSensor != null && !useDirectBypass && durabilityGuard.isPreviewStalled(4200L)) {
@@ -166,9 +231,9 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                 val ss = sec % 60L
                 val vu = (videoRecorder.lastAudioLevel * 100).roundToInt()
                 val lensTag = if (isFrontFacing) "SELFIE" else "REAR"
-                val fpsTag = if (prefer60Fps) "60" else "30"
+                val recTag = if (isDirectRecording) "DIR" else activeGlTag
                 val resTag = videoRecorder.activeProfile?.let { "${it.width}x${it.height}" } ?: "REC"
-                binding.tvStatusBadge.text = String.format("REC %02d:%02d • %s %sfps • %s %.1fx • MIC %d%%", mm, ss, resTag, fpsTag, lensTag, currentUiZoom, vu)
+                binding.tvStatusBadge.text = String.format("REC %02d:%02d • %s %dfps %s • %s • MIC %d%%", mm, ss, resTag, fpsMode.fps, speedMode.shortLabel, recTag, vu)
             }
             uiHandler.postDelayed(this, 33L)
         }
@@ -197,11 +262,12 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             it.refreshVitals()
         }
         lightSensorEngine = SaraviLightSensorEngine(this)
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
-        // Restore persisted preferences
         mirrorEnabled = durabilityGuard.mirrorEnabled
         flipVerticalEnabled = durabilityGuard.flipVerticalEnabled
-        prefer60Fps = durabilityGuard.prefer60Fps
+        fpsMode = if (durabilityGuard.prefer60Fps) VideoFpsMode.FPS_60 else VideoFpsMode.FPS_30
         antiBanding50Hz = durabilityGuard.antiBanding50Hz
         focusEngine.focusPlaneMode = FocusPlaneMode.entries.firstOrNull { it.name == durabilityGuard.focusModeName }
             ?: FocusPlaneMode.AUTO_SUBJECT
@@ -218,11 +284,11 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             actionSound.load(MediaActionSound.SHUTTER_CLICK)
             actionSound.load(MediaActionSound.START_VIDEO_RECORDING)
             actionSound.load(MediaActionSound.STOP_VIDEO_RECORDING)
+            actionSound.load(MediaActionSound.FOCUS_COMPLETE)
         } catch (_: Throwable) {
         }
 
         glEngine.onFrameRendered = { durabilityGuard.markFrameAlive() }
-
         cameraEngine = SaraviCameraEngine(this).also { it.listener = this }
         actionStabilizer = ActionStabilizer(this)
         videoRecorder = SaraviVideoRecorder(this)
@@ -249,22 +315,12 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         val baseBottomPad = binding.bottomDeck.paddingBottom
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-            binding.topBar.setPadding(
-                binding.topBar.paddingLeft,
-                baseTopPad + bars.top,
-                binding.topBar.paddingRight,
-                binding.topBar.paddingBottom
-            )
+            binding.topBar.setPadding(binding.topBar.paddingLeft, baseTopPad + bars.top, binding.topBar.paddingRight, binding.topBar.paddingBottom)
             (binding.statusRow.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
                 lp.topMargin = baseStatusTopMargin + bars.top + 8
                 binding.statusRow.layoutParams = lp
             }
-            binding.bottomDeck.setPadding(
-                binding.bottomDeck.paddingLeft,
-                binding.bottomDeck.paddingTop,
-                binding.bottomDeck.paddingRight,
-                baseBottomPad + bars.bottom + 8
-            )
+            binding.bottomDeck.setPadding(binding.bottomDeck.paddingLeft, binding.bottomDeck.paddingTop, binding.bottomDeck.paddingRight, baseBottomPad + bars.bottom + 8)
             insets
         }
         ViewCompat.requestApplyInsets(binding.root)
@@ -274,6 +330,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         super.onResume()
         actionStabilizer.start()
         lightSensorEngine.start()
+        accelSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
         durabilityGuard.markFrameAlive()
         durabilityGuard.refreshVitals()
         refreshGalleryThumbnail()
@@ -290,6 +347,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         if (isRecording) toggleRecording()
         actionStabilizer.stop()
         lightSensorEngine.stop()
+        sensorManager.unregisterListener(this)
         cameraEngine.close()
     }
 
@@ -298,9 +356,21 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         bridgeServer.stop()
         cameraEngine.shutdown()
         glEngine.release()
+        segmenter.close()
         processingExecutor.shutdown()
         try { actionSound.release() } catch (_: Throwable) {}
     }
+
+    override fun onSensorChanged(event: SensorEvent) {
+        if (event.sensor.type == Sensor.TYPE_ACCELEROMETER && event.values.size >= 2) {
+            val gx = event.values[0]
+            val gy = event.values[1]
+            val angleDeg = Math.toDegrees(atan2(gx.toDouble(), gy.toDouble())).toFloat()
+            binding.focusOverlay.tiltDegrees = angleDeg
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     private fun setupViewfinderTexture() {
         binding.viewfinderTexture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -310,16 +380,12 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                 viewHeight = height.coerceAtLeast(1)
                 attachGlAndOpen(surface, viewWidth, viewHeight)
             }
-
             override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
                 viewWidth = width.coerceAtLeast(1)
                 viewHeight = height.coerceAtLeast(1)
                 glEngine.updatePreviewSize(viewWidth, viewHeight)
-                if (useDirectBypass) {
-                    applyDirectTextureTransform(cameraEngine.activeSensor, viewWidth, viewHeight)
-                }
+                if (useDirectBypass) applyDirectTextureTransform(cameraEngine.activeSensor, viewWidth, viewHeight)
             }
-
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                 uiHandler.removeCallbacks(openRunnable)
                 cameraEngine.close()
@@ -327,7 +393,6 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                 viewSurfaceTexture = null
                 return true
             }
-
             override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
                 if (useDirectBypass) durabilityGuard.markFrameAlive()
             }
@@ -342,9 +407,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             onReady = { _, glVer ->
                 useDirectBypass = false
                 activeGlTag = "GLES$glVer"
-                runOnUiThread {
-                    if (hasCameraPermission()) requestOpenCamera(delayMs = 40L)
-                }
+                runOnUiThread { if (hasCameraPermission()) requestOpenCamera(delayMs = 40L) }
             },
             onFallbackDirectSurface = { reason ->
                 useDirectBypass = true
@@ -370,13 +433,17 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             binding.tvStatusBadge.text = "NO CAMERA SENSOR FOUND"
             return
         }
-        glEngine.pace60FpsEncoder = prefer60Fps && sensor.fps60Range == null
-        if (useDirectBypass) {
-            applyDirectTextureTransform(sensor, viewWidth, viewHeight)
-        }
+        glEngine.pace60FpsEncoder = (fpsMode == VideoFpsMode.FPS_60) && (sensor.fps60Range == null)
+        if (useDirectBypass) applyDirectTextureTransform(sensor, viewWidth, viewHeight)
         val split = cameraEngine.lensCoordinator.splitZoom(sensor, currentUiZoom)
         val tuning = buildCurrentTuning(split.hardwareZoom)
-        cameraEngine.openSensor(sensor, targetTex, tuning, useHighResJpeg = useHighResRaw50Mp)
+        cameraEngine.openSensor(
+            sensor = sensor,
+            outputSurfaceTexture = targetTex,
+            tuning = tuning,
+            useHighResJpeg = useHighResRaw50Mp,
+            includeRawDng = captureRawDng && sensor.supportsRaw
+        )
     }
 
     private fun setupUiControls() {
@@ -410,17 +477,13 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             }
             val pct = (denoiseStrength * 100f).roundToInt()
             binding.btnDenoise.text = if (pct == 0) "NR:OFF" else "NR:$pct%"
-            binding.btnDenoise.setTextColor(
-                ContextCompat.getColor(this, if (pct == 0) R.color.text_secondary else R.color.saravi_teal)
-            )
+            binding.btnDenoise.setTextColor(ContextCompat.getColor(this, if (pct == 0) R.color.text_secondary else R.color.saravi_teal))
         }
 
         binding.btnAction.setOnClickListener {
             actionModeEnabled = !actionModeEnabled
             actionStabilizer.enabled = actionModeEnabled
-            binding.btnAction.setTextColor(
-                ContextCompat.getColor(this, if (actionModeEnabled) R.color.saravi_amber else R.color.text_secondary)
-            )
+            binding.btnAction.setTextColor(ContextCompat.getColor(this, if (actionModeEnabled) R.color.saravi_amber else R.color.text_secondary))
             pushTuning()
         }
 
@@ -440,44 +503,103 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
 
         binding.btnFocusMode.setOnClickListener {
             val modes = FocusPlaneMode.entries
-            focusEngine.focusPlaneMode = modes[(focusEngine.focusPlaneMode.ordinal + 1) % modes.size]
-            durabilityGuard.focusModeName = focusEngine.focusPlaneMode.name
-            if (focusEngine.focusPlaneMode == FocusPlaneMode.NEAR_BG_BLUR) {
-                focusEngine.targetFocusDistance = 0.22f
-                binding.seekFocusDist.progress = 22
-            } else if (focusEngine.focusPlaneMode == FocusPlaneMode.FAR_FG_BLUR) {
-                focusEngine.targetFocusDistance = 0.85f
-                binding.seekFocusDist.progress = 85
-            }
-            updateOpticalToggleVisuals()
-            updateModePanels()
-            pushTuning()
+            setFocusPlaneMode(modes[(focusEngine.focusPlaneMode.ordinal + 1) % modes.size])
         }
 
         binding.btnFpsToggle.setOnClickListener {
             if (isRecording) return@setOnClickListener
-            prefer60Fps = !prefer60Fps
-            durabilityGuard.prefer60Fps = prefer60Fps
+            val list = VideoFpsMode.entries
+            fpsMode = list[(fpsMode.ordinal + 1) % list.size]
+            durabilityGuard.prefer60Fps = (fpsMode == VideoFpsMode.FPS_60)
             cameraEngine.activeSensor?.let { s ->
-                glEngine.pace60FpsEncoder = prefer60Fps && s.fps60Range == null
+                glEngine.pace60FpsEncoder = (fpsMode == VideoFpsMode.FPS_60) && (s.fps60Range == null)
             }
             updateOpticalToggleVisuals()
             pushTuning()
+        }
+
+        binding.btnHdr.setOnClickListener {
+            hdrEnabled = !hdrEnabled
+            updateOpticalToggleVisuals()
+        }
+
+        binding.btnTimer.setOnClickListener {
+            val list = TimerMode.entries
+            timerMode = list[(timerMode.ordinal + 1) % list.size]
+            updateOpticalToggleVisuals()
+        }
+
+        binding.btnGrid.setOnClickListener {
+            val list = GridOverlayMode.entries
+            gridMode = list[(gridMode.ordinal + 1) % list.size]
+            binding.focusOverlay.gridMode = gridMode
+            updateOpticalToggleVisuals()
+        }
+
+        binding.btnZebra.setOnClickListener {
+            zebraEnabled = !zebraEnabled
+            updateOpticalToggleVisuals()
+        }
+
+        binding.btnHist.setOnClickListener {
+            histogramEnabled = !histogramEnabled
+            binding.histogramView.visibility = if (histogramEnabled) View.VISIBLE else View.GONE
+            updateOpticalToggleVisuals()
+        }
+
+        binding.btnSpeed.setOnClickListener {
+            if (isRecording) return@setOnClickListener
+            val list = VideoSpeedMode.entries
+            speedMode = list[(speedMode.ordinal + 1) % list.size]
+            updateOpticalToggleVisuals()
+        }
+
+        binding.btnDng.setOnClickListener {
+            val canRaw = cameraEngine.activeSensor?.supportsRaw == true
+            if (!canRaw) {
+                Toast.makeText(this, "RAW DNG unsupported on this lens", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            captureRawDng = !captureRawDng
+            updateOpticalToggleVisuals()
+            requestOpenCamera(delayMs = 40L)
+        }
+
+        // Immediate Tap-to-Blur popup actions
+        binding.btnTapSharp.setOnClickListener {
+            focusEngine.focusPlaneMode = FocusPlaneMode.AUTO_SUBJECT
+            focusEngine.apertureF = 16.0f
+            binding.seekAperture.progress = 100
+            updateOpticalToggleVisuals()
+            updateModePanels()
+            pushTuning()
+        }
+        binding.btnTapBlurBg.setOnClickListener {
+            setFocusPlaneMode(FocusPlaneMode.NEAR_BG_BLUR)
+            focusEngine.apertureF = 2.0f
+            binding.seekAperture.progress = 6
+            binding.tvAperture.text = "f/2.0"
+        }
+        binding.btnTapBlurFg.setOnClickListener {
+            setFocusPlaneMode(FocusPlaneMode.FAR_FG_BLUR)
+            focusEngine.apertureF = 2.0f
+            binding.seekAperture.progress = 6
+            binding.tvAperture.text = "f/2.0"
+        }
+        binding.btnTapLock.setOnClickListener {
+            aeAfLocked = !aeAfLocked
+            cameraEngine.triggerTapFocus(focusEngine.currentX, focusEngine.currentY, lockAeAf = aeAfLocked)
+            binding.btnTapLock.setTextColor(ContextCompat.getColor(this, if (aeAfLocked) R.color.saravi_amber else R.color.text_secondary))
+            if (aeAfLocked) Toast.makeText(this, getString(R.string.focus_locked), Toast.LENGTH_SHORT).show()
         }
 
         binding.btnStyles.setOnClickListener {
             binding.stylePanel.visibility = if (binding.stylePanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
-
         binding.btnResetStyle.setOnClickListener { applyStylePreset(StylePreset.STANDARD) }
-
-        binding.stylePad.onChanged = { tone, color ->
-            styleTone = tone
-            styleColor = color
-        }
+        binding.stylePad.onChanged = { tone, color -> styleTone = tone; styleColor = color }
 
         binding.btnProbe.setOnClickListener { showHardwareInspectorDialog() }
-
         binding.btnProbe.setOnLongClickListener {
             antiBanding50Hz = !antiBanding50Hz
             durabilityGuard.antiBanding50Hz = antiBanding50Hz
@@ -506,9 +628,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         binding.btnFlipCamera.setOnClickListener(flipAction)
         binding.btnTopFlip.setOnClickListener(flipAction)
 
-        binding.btnGallery.setOnClickListener {
-            startActivity(Intent(this, GalleryActivity::class.java))
-        }
+        binding.btnGallery.setOnClickListener { startActivity(Intent(this, GalleryActivity::class.java)) }
 
         binding.btnVolMode.setOnClickListener {
             val values = VolumeControlRole.entries
@@ -520,8 +640,14 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             when (currentMode) {
                 CaptureMode.VIDEO, CaptureMode.CINEMATIC -> toggleRecording()
-                else -> triggerPhotoCapture()
+                else -> triggerPhotoWithOptionalTimer(burstCount = 1)
             }
+        }
+        binding.btnShutter.setOnLongClickListener {
+            if (currentMode == CaptureMode.VIDEO || currentMode == CaptureMode.CINEMATIC) return@setOnLongClickListener false
+            it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            triggerPhotoWithOptionalTimer(burstCount = 5)
+            true
         }
 
         binding.focusOverlay.onTapNormalized = { nx, ny ->
@@ -532,9 +658,15 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             } else {
                 lastTapMs = now
                 focusEngine.onTapFocus(nx, ny, latestFaces)
+                sampleTapColor(nx, ny)
                 val sx = if (mirrorEnabled) 1f - nx else nx
                 val sy = if (flipVerticalEnabled) 1f - ny else ny
-                cameraEngine.triggerTapFocus(sx, sy)
+                cameraEngine.triggerTapFocus(sx, sy, lockAeAf = aeAfLocked)
+
+                // Immediately pop inline Tap-to-Blur controls!
+                binding.tapBlurRow.visibility = View.VISIBLE
+                uiHandler.removeCallbacks(hideTapBlurRunnable)
+                uiHandler.postDelayed(hideTapBlurRunnable, 5500L)
             }
         }
 
@@ -564,8 +696,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 val range = cameraEngine.activeSensor?.aeCompRange ?: return
                 val step = cameraEngine.activeSensor?.aeCompStep ?: 0.33f
-                val t = progress / 100f
-                currentEvIndex = (range.lower + t * (range.upper - range.lower)).roundToInt()
+                currentEvIndex = (range.lower + (progress / 100f) * (range.upper - range.lower)).roundToInt()
                 binding.tvEvReadout.text = String.format("EV %+.1f", currentEvIndex * step)
                 pushTuning()
             }
@@ -573,32 +704,105 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
         })
 
+        binding.seekManualIso.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val r = cameraEngine.activeSensor?.isoRange ?: return
+                if (progress == 0) {
+                    manualIso = null
+                    binding.tvManualIso.text = "ISO A"
+                } else {
+                    manualIso = (r.lower + (progress / 100f) * (r.upper - r.lower)).roundToInt()
+                    binding.tvManualIso.text = "I:$manualIso"
+                }
+                if (fromUser) pushTuning()
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
+        binding.seekManualShutter.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (progress == 50) {
+                    manualExposureNs = null
+                    binding.tvManualShutter.text = "S:AUTO"
+                } else {
+                    // Map 0..100 -> 1/2000s .. 1/4s logarithmically
+                    val frac = 1.0 / (4.0 * 500.0.pow((100 - progress) / 100.0))
+                    manualExposureNs = (frac * 1_000_000_000.0).toLong().coerceAtLeast(100_000L)
+                    binding.tvManualShutter.text = "1/${(1.0 / frac).roundToInt()}"
+                }
+                if (fromUser) pushTuning()
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
         binding.btnPeaking.setOnClickListener {
             focusPeakingEnabled = !focusPeakingEnabled
-            binding.btnPeaking.setTextColor(
-                ContextCompat.getColor(this, if (focusPeakingEnabled) R.color.saravi_amber else R.color.text_secondary)
-            )
+            binding.btnPeaking.setTextColor(ContextCompat.getColor(this, if (focusPeakingEnabled) R.color.saravi_amber else R.color.text_secondary))
         }
     }
 
+    private fun setFocusPlaneMode(mode: FocusPlaneMode) {
+        focusEngine.focusPlaneMode = mode
+        durabilityGuard.focusModeName = mode.name
+        if (mode == FocusPlaneMode.NEAR_BG_BLUR) {
+            focusEngine.targetFocusDistance = 0.22f
+            binding.seekFocusDist.progress = 22
+            if (focusEngine.apertureF > 6.0f) focusEngine.apertureF = 2.0f
+        } else if (mode == FocusPlaneMode.FAR_FG_BLUR) {
+            focusEngine.targetFocusDistance = 0.85f
+            binding.seekFocusDist.progress = 85
+            if (focusEngine.apertureF > 6.0f) focusEngine.apertureF = 2.0f
+        }
+        updateOpticalToggleVisuals()
+        updateModePanels()
+        pushTuning()
+    }
+
+    private fun sampleTapColor(nx: Float, ny: Float) {
+        try {
+            val bmp = binding.viewfinderTexture.getBitmap(64, 64) ?: return
+            val px = (nx * (bmp.width - 1)).roundToInt().coerceIn(0, bmp.width - 1)
+            val py = (ny * (bmp.height - 1)).roundToInt().coerceIn(0, bmp.height - 1)
+            val col = bmp.getPixel(px, py)
+            tapColorR = Color.red(col) / 255f
+            tapColorG = Color.green(col) / 255f
+            tapColorB = Color.blue(col) / 255f
+            bmp.recycle()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun computeHistogram64(bmp: android.graphics.Bitmap): IntArray {
+        val bins = IntArray(64)
+        val w = bmp.width; val h = bmp.height
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        for (c in px) {
+            val y = (0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) + 0.114f * (c and 0xFF)).toInt()
+            bins[(y shr 2).coerceIn(0, 63)]++
+        }
+        return bins
+    }
+
     private fun updateOpticalToggleVisuals() {
-        binding.btnMirror.setTextColor(
-            ContextCompat.getColor(this, if (mirrorEnabled) R.color.saravi_amber else R.color.text_secondary)
-        )
-        binding.btnFlipV.setTextColor(
-            ContextCompat.getColor(this, if (flipVerticalEnabled) R.color.saravi_amber else R.color.text_secondary)
-        )
+        binding.btnMirror.setTextColor(ContextCompat.getColor(this, if (mirrorEnabled) R.color.saravi_amber else R.color.text_secondary))
+        binding.btnFlipV.setTextColor(ContextCompat.getColor(this, if (flipVerticalEnabled) R.color.saravi_amber else R.color.text_secondary))
         binding.btnFocusMode.text = "FOCUS:${focusEngine.focusPlaneMode.shortLabel}"
-        binding.btnFocusMode.setTextColor(
-            ContextCompat.getColor(
-                this,
-                if (focusEngine.focusPlaneMode == FocusPlaneMode.AUTO_SUBJECT) R.color.saravi_amber else R.color.saravi_teal
-            )
-        )
-        binding.btnFpsToggle.text = if (prefer60Fps) "60FPS" else "30FPS"
-        binding.btnFpsToggle.setTextColor(
-            ContextCompat.getColor(this, if (prefer60Fps) R.color.saravi_teal else R.color.text_secondary)
-        )
+        binding.btnFocusMode.setTextColor(ContextCompat.getColor(this, if (focusEngine.focusPlaneMode == FocusPlaneMode.AUTO_SUBJECT) R.color.saravi_amber else R.color.saravi_teal))
+        binding.btnFpsToggle.text = "${fpsMode.fps}FPS"
+        binding.btnFpsToggle.setTextColor(ContextCompat.getColor(this, if (fpsMode == VideoFpsMode.FPS_60) R.color.saravi_teal else R.color.saravi_amber))
+        binding.btnHdr.setTextColor(ContextCompat.getColor(this, if (hdrEnabled) R.color.saravi_amber else R.color.text_secondary))
+        binding.btnTimer.text = timerMode.shortLabel
+        binding.btnTimer.setTextColor(ContextCompat.getColor(this, if (timerMode != TimerMode.OFF) R.color.saravi_amber else R.color.text_secondary))
+        binding.btnGrid.text = gridMode.shortLabel
+        binding.btnGrid.setTextColor(ContextCompat.getColor(this, if (gridMode != GridOverlayMode.OFF) R.color.saravi_amber else R.color.text_secondary))
+        binding.btnZebra.setTextColor(ContextCompat.getColor(this, if (zebraEnabled) R.color.saravi_red else R.color.text_secondary))
+        binding.btnHist.setTextColor(ContextCompat.getColor(this, if (histogramEnabled) R.color.saravi_amber else R.color.text_secondary))
+        binding.btnSpeed.text = speedMode.shortLabel
+        binding.btnSpeed.setTextColor(ContextCompat.getColor(this, if (speedMode != VideoSpeedMode.NORMAL_1X) R.color.saravi_amber else R.color.text_secondary))
+        binding.btnDng.setTextColor(ContextCompat.getColor(this, if (captureRawDng) R.color.saravi_teal else R.color.text_secondary))
         binding.tvFocusDist.text = formatFocusDistanceLabel(focusEngine.targetFocusDistance)
     }
 
@@ -615,7 +819,9 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         isFrontFacing = !isFrontFacing
         currentUiZoom = 1.0f
+        aeAfLocked = false
         focusEngine.unlockAutoTracking()
+        glEngine.clearAiMask()
         if (isFrontFacing && flashMode == FlashMode.TORCH) {
             flashMode = FlashMode.AUTO
             binding.btnFlash.text = "F:AUTO"
@@ -648,12 +854,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                 textSize = 12f
                 isAllCaps = true
                 setPadding(24, 8, 24, 8)
-                setTextColor(
-                    ContextCompat.getColor(
-                        context,
-                        if (mode == currentMode) R.color.saravi_amber else R.color.text_secondary
-                    )
-                )
+                setTextColor(ContextCompat.getColor(context, if (mode == currentMode) R.color.saravi_amber else R.color.text_secondary))
                 setOnClickListener {
                     if (isRecording) return@setOnClickListener
                     currentMode = mode
@@ -675,6 +876,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         binding.apertureBar.visibility = if (showBokeh) View.VISIBLE else View.GONE
         binding.focusBar.visibility = if (focusEngine.focusPlaneMode != FocusPlaneMode.AUTO_SUBJECT) View.VISIBLE else View.GONE
         binding.proBar.visibility = if (currentMode == CaptureMode.PRO) View.VISIBLE else View.GONE
+        binding.proManualRow.visibility = if (currentMode == CaptureMode.PRO && cameraEngine.activeSensor?.supportsManualSensor == true) View.VISIBLE else View.GONE
     }
 
     private fun rebuildStylePresets() {
@@ -685,12 +887,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                 text = preset.label
                 textSize = 10f
                 setPadding(18, 10, 18, 10)
-                setTextColor(
-                    ContextCompat.getColor(
-                        context,
-                        if (preset == currentStylePreset) R.color.saravi_amber else R.color.text_primary
-                    )
-                )
+                setTextColor(ContextCompat.getColor(context, if (preset == currentStylePreset) R.color.saravi_amber else R.color.text_primary))
                 setOnClickListener { applyStylePreset(preset) }
             }
             row.addView(chip)
@@ -729,8 +926,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                     binding.zoomWheel.visibility = View.GONE
                 }
                 setOnLongClickListener {
-                    binding.zoomWheel.visibility =
-                        if (binding.zoomWheel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                    binding.zoomWheel.visibility = if (binding.zoomWheel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
                     true
                 }
             }
@@ -770,11 +966,14 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             evCompIndex = currentEvIndex,
             isLogFlat = currentStylePreset.isLogFlat,
             actionMode = actionModeEnabled,
-            prefer60Fps = prefer60Fps,
+            targetFps = fpsMode.fps,
             antiBanding50Hz = antiBanding50Hz,
             focusPlaneMode = focusEngine.focusPlaneMode,
             focusDistanceNorm = focusEngine.targetFocusDistance,
-            lockAeAwb = isRecording && currentMode == CaptureMode.PRO
+            afLockActive = aeAfLocked,
+            manualIso = if (currentMode == CaptureMode.PRO) manualIso else null,
+            manualExposureNs = if (currentMode == CaptureMode.PRO) manualExposureNs else null,
+            lockAeAwb = aeAfLocked || (isRecording && currentMode == CaptureMode.PRO)
         )
     }
 
@@ -783,23 +982,42 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             val latest = SaraviMediaStore.listRecentMedia(this, limit = 1).firstOrNull()
             val thumb = latest?.let { SaraviMediaStore.loadThumbnail(this, it, maxDim = 140) }
             runOnUiThread {
-                if (thumb != null) {
-                    binding.imgGalleryThumb.setImageBitmap(thumb)
-                } else {
-                    binding.imgGalleryThumb.setImageResource(R.drawable.ic_saravi_portrait)
-                }
+                if (thumb != null) binding.imgGalleryThumb.setImageBitmap(thumb)
+                else binding.imgGalleryThumb.setImageResource(R.drawable.ic_saravi_portrait)
                 binding.tvVideoPlayBadge.visibility = if (latest?.isVideo == true) View.VISIBLE else View.GONE
             }
         }
     }
 
     private fun playShutterFeedback() {
-        try {
-            actionSound.play(MediaActionSound.SHUTTER_CLICK)
-        } catch (_: Throwable) {
-        }
+        try { actionSound.play(MediaActionSound.SHUTTER_CLICK) } catch (_: Throwable) {}
         binding.shutterFlashOverlay.visibility = View.VISIBLE
         uiHandler.postDelayed({ binding.shutterFlashOverlay.visibility = View.GONE }, 90L)
+    }
+
+    private fun triggerPhotoWithOptionalTimer(burstCount: Int) {
+        if (timerMode == TimerMode.OFF || burstCount > 1) {
+            burstRemaining = burstCount - 1
+            triggerPhotoCapture()
+            return
+        }
+        var remain = timerMode.seconds
+        binding.tvTimerCountdown.visibility = View.VISIBLE
+        val tick = object : Runnable {
+            override fun run() {
+                if (remain <= 0) {
+                    binding.tvTimerCountdown.visibility = View.GONE
+                    burstRemaining = 0
+                    triggerPhotoCapture()
+                } else {
+                    binding.tvTimerCountdown.text = remain.toString()
+                    try { actionSound.play(MediaActionSound.FOCUS_COMPLETE) } catch (_: Throwable) {}
+                    remain--
+                    uiHandler.postDelayed(this, 1000L)
+                }
+            }
+        }
+        uiHandler.post(tick)
     }
 
     private fun triggerPhotoCapture() {
@@ -809,7 +1027,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         }
         durabilityGuard.refreshVitals()
         if (durabilityGuard.isStorageLow) {
-            Toast.makeText(this, getString(R.string.low_storage_warning), Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, getString(R.string.low_storage_warning), Toast.LENGTH_LONG).show()
         }
         if (!shutterBusy.compareAndSet(false, true)) return
         uiHandler.postDelayed({ shutterBusy.set(false) }, 3500L)
@@ -821,17 +1039,11 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             try {
                 playShutterFeedback()
                 val jpegOrientation = sensor.sensorOrientation % 360
-                if (currentMode == CaptureMode.NIGHT) {
-                    cameraEngine.captureNightBurstOrJpeg(jpegOrientation) { frames ->
+                if (currentMode == CaptureMode.NIGHT || hdrEnabled) {
+                    val onBurst: (List<RawYuvFrame>) -> Unit = { frames ->
                         processingExecutor.execute {
                             try {
-                                val styleParams = MultiFrameEngine.StyleParams(
-                                    tone = styleTone,
-                                    color = styleColor,
-                                    warmth = styleWarmth,
-                                    isLogFlat = currentStylePreset.isLogFlat,
-                                    isMonochrome = currentStylePreset.isMonochrome
-                                )
+                                val styleParams = MultiFrameEngine.StyleParams(styleTone, styleColor, styleWarmth, currentStylePreset.isLogFlat, currentStylePreset.isMonochrome)
                                 val effMirror = (sensor.isFrontFacing && SaraviQuirks.activeProfile.mirrorSelfieOutputByDefault) xor mirrorEnabled
                                 val bmp = MultiFrameEngine.fuseToBitmap(
                                     frames = frames,
@@ -840,25 +1052,26 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                                     rotationDegrees = if (sensor.isFrontFacing) (360 - sensor.sensorOrientation) % 360 else sensor.sensorOrientation,
                                     mirrorHorizontal = effMirror,
                                     flipVertical = flipVerticalEnabled,
-                                    lowLightGain = maxOf(0.55f, lightSensorEngine.lowLightGain),
-                                    isNightBoost = true,
+                                    lowLightGain = if (currentMode == CaptureMode.NIGHT) maxOf(0.55f, lightSensorEngine.lowLightGain) else lightSensorEngine.lowLightGain,
+                                    isNightBoost = currentMode == CaptureMode.NIGHT,
                                     targetLongEdge = SaraviQuirks.activeProfile.target2KLongEdge
                                 )
-                                SaraviMediaStore.saveBitmapJpeg(this, bmp, if (sensor.isFrontFacing) "SARAVI_2K_NIGHT_S" else "SARAVI_2K_NIGHT")
+                                val tag = if (hdrEnabled) "SARAVI_2K_HDR" else "SARAVI_2K_NIGHT"
+                                SaraviMediaStore.saveBitmapJpeg(this, bmp, tag)
                                 bmp.recycle()
                                 refreshGalleryThumbnail()
-                                runOnUiThread {
-                                    Toast.makeText(this, getString(R.string.saved_media), Toast.LENGTH_SHORT).show()
-                                }
+                                runOnUiThread { Toast.makeText(this, getString(R.string.saved_media), Toast.LENGTH_SHORT).show() }
                             } catch (t: Throwable) {
-                                runOnUiThread { Toast.makeText(this, "Night save failed: ${t.message}", Toast.LENGTH_SHORT).show() }
+                                runOnUiThread { Toast.makeText(this, "Save failed: ${t.message}", Toast.LENGTH_SHORT).show() }
                             } finally {
                                 shutterBusy.set(false)
                             }
                         }
                     }
+                    if (hdrEnabled) cameraEngine.captureHdrBurstOrJpeg(jpegOrientation, onBurst)
+                    else cameraEngine.captureNightBurstOrJpeg(jpegOrientation, onBurst)
                 } else {
-                    cameraEngine.captureFullResJpeg(jpegOrientation)
+                    cameraEngine.captureFullResJpeg(jpegOrientation, captureRawDng = captureRawDng && sensor.supportsRaw)
                 }
             } catch (t: Throwable) {
                 shutterBusy.set(false)
@@ -886,26 +1099,30 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         }
     }
 
+    /**
+     * Saravi v3.0.0: NEVER blocks recording!
+     * Uses GPU GLES3/GLES2 encoder surface when active (now fixed on Mali-G57!),
+     * and falls back automatically to Direct Camera2 Video Surface if GL bypass is active.
+     */
     private fun toggleRecording() {
         if (!isRecording) {
-            if (useDirectBypass) {
-                Toast.makeText(this, "Video recording requires GL pipeline", Toast.LENGTH_SHORT).show()
-                return
-            }
             durabilityGuard.refreshVitals()
             if (durabilityGuard.isStorageLow) {
                 Toast.makeText(this, getString(R.string.low_storage_warning), Toast.LENGTH_SHORT).show()
             }
-            try {
-                actionSound.play(MediaActionSound.START_VIDEO_RECORDING)
-            } catch (_: Throwable) {}
+            try { actionSound.play(MediaActionSound.START_VIDEO_RECORDING) } catch (_: Throwable) {}
             focusEngine.startRecording()
-            val reqFps = if (prefer60Fps) 60 else 30
-            val started = videoRecorder.start(targetFps = reqFps)
+            val started = videoRecorder.start(targetFps = fpsMode.fps)
             if (started != null) {
                 val (surf, profile) = started
-                glEngine.pace60FpsEncoder = prefer60Fps && (cameraEngine.activeSensor?.fps60Range == null)
-                glEngine.attachEncoderSurface(surf, profile.width, profile.height)
+                if (useDirectBypass) {
+                    isDirectRecording = true
+                    cameraEngine.attachDirectVideoSurface(surf)
+                } else {
+                    isDirectRecording = false
+                    glEngine.pace60FpsEncoder = (fpsMode == VideoFpsMode.FPS_60) && (cameraEngine.activeSensor?.fps60Range == null)
+                    glEngine.attachEncoderSurface(surf, profile.width, profile.height)
+                }
                 isRecording = true
                 recordStartMs = System.currentTimeMillis()
                 pushTuning()
@@ -915,12 +1132,15 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                 Toast.makeText(this, "Video encoder failed to start", Toast.LENGTH_SHORT).show()
             }
         } else {
-            try {
-                actionSound.play(MediaActionSound.STOP_VIDEO_RECORDING)
-            } catch (_: Throwable) {}
+            try { actionSound.play(MediaActionSound.STOP_VIDEO_RECORDING) } catch (_: Throwable) {}
             isRecording = false
             focusEngine.stopRecording()
-            glEngine.attachEncoderSurface(null)
+            if (isDirectRecording) {
+                isDirectRecording = false
+                cameraEngine.attachDirectVideoSurface(null)
+            } else {
+                glEngine.attachEncoderSurface(null)
+            }
             val exported = videoRecorder.stopAndExport(
                 currentStylePreset.id,
                 if (currentMode == CaptureMode.CINEMATIC) focusEngine.recordedKeyframes.toList() else null
@@ -948,10 +1168,9 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         val s = cameraEngine.activeSensor ?: return
         val split = cameraEngine.lensCoordinator.splitZoom(s, currentUiZoom)
         val role = if (s.isFrontFacing) "SELFIE" else if (s.role == LensRole.REAR_ULTRA) "ULTRA" else "REAR"
-        val fpsTag = if (prefer60Fps) "60" else "30"
         binding.tvStatusBadge.text = String.format(
-            "2K %sfps • %s %dmm (%.1fx) • %s",
-            fpsTag, role, split.equivMm, split.uiZoom, activeGlTag
+            "2K %dfps • %s %dmm (%.1fx) • %s",
+            fpsMode.fps, role, split.equivMm, split.uiZoom, activeGlTag
         )
     }
 
@@ -974,12 +1193,9 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         if (sensor == null || vw <= 0 || vh <= 0) return
         val (ax, ay) = computeAspectCrop(sensor, vw, vh)
         val matrix = Matrix()
-        val cx = vw / 2f
-        val cy = vh / 2f
+        val cx = vw / 2f; val cy = vh / 2f
         val effMirror = sensor.isFrontFacing xor mirrorEnabled
-        val sx = if (effMirror) -1f / ax else 1f / ax
-        val sy = if (flipVerticalEnabled) -1f / ay else 1f / ay
-        matrix.postScale(sx, sy, cx, cy)
+        matrix.postScale(if (effMirror) -1f / ax else 1f / ax, if (flipVerticalEnabled) -1f / ay else 1f / ay, cx, cy)
         binding.viewfinderTexture.setTransform(matrix)
     }
 
@@ -993,15 +1209,14 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                     binding.tvAperture.text = String.format("f/%.1f", focusEngine.apertureF)
                 }
                 VolumeControlRole.EV -> {
-                    val range = cameraEngine.activeSensor?.aeCompRange
-                    if (range != null) {
+                    cameraEngine.activeSensor?.aeCompRange?.let { range ->
                         currentEvIndex = (currentEvIndex + dir.toInt()).coerceIn(range.lower, range.upper)
                         pushTuning()
                     }
                 }
                 VolumeControlRole.SHUTTER -> {
                     if (currentMode == CaptureMode.VIDEO || currentMode == CaptureMode.CINEMATIC) toggleRecording()
-                    else triggerPhotoCapture()
+                    else triggerPhotoWithOptionalTimer(burstCount = 1)
                 }
             }
             return true
@@ -1012,38 +1227,32 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
     private fun showHardwareInspectorDialog() {
         val quirks = SaraviQuirks.activeProfile
         val sb = StringBuilder()
-        sb.appendLine("Saravi v2.0.0 • ${quirks.profileName}")
+        sb.appendLine("Saravi v3.0.0 • ${quirks.profileName}")
         sb.appendLine("Optics: Canon EOS R5 II + EF-S 18-55mm IS STM")
-        sb.appendLine("Pipeline: $activeGlTag / $activeStreamMode")
+        sb.appendLine("AI Seg: ${if (segmenter.isAvailable) "ML Kit Selfie ACTIVE" else "fallback"} | Pipeline: $activeGlTag / $activeStreamMode")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
         sb.appendLine("Safe HW ISP Zoom Cap: ${quirks.maxSafeHardwareZoom}x (GPU up to ${quirks.defaultMaxVirtualZoom}x)")
         sb.appendLine("Ambient Light: ${lightSensorEngine.statusSummary()}")
-        sb.appendLine("Gyroscope Action Mode: ${if (actionStabilizer.hasGyroscope) "YES" else "NO"}")
-        sb.appendLine("Video Target: ${videoRecorder.selectBestEncoderProfile(targetFps = if (prefer60Fps) 60 else 30).let { "${it.width}x${it.height} @ ${it.fps}fps (${it.bitrateBps / 1_000_000}Mbps)" }}")
+        sb.appendLine("Video Target: ${videoRecorder.selectBestEncoderProfile(targetFps = fpsMode.fps).let { "${it.width}x${it.height} @ ${it.fps}fps (${it.bitrateBps / 1_000_000}Mbps)" }}")
         sb.appendLine("--- Durability Guard ---")
         sb.appendLine(durabilityGuard.buildHealthReport())
-        sb.appendLine("--- Discovered Sensors ---")
+        sb.appendLine("--- Discovered Sensors & OEM Extensions ---")
         cameraEngine.discoveredSensors.forEach { s ->
+            val ext = if (s.supportedExtensions.isEmpty()) "none" else s.supportedExtensions.joinToString(",")
             sb.appendLine("ID ${s.cameraId} [${s.role}] • ${s.hardwareLevelName}")
-            sb.appendLine("  Max MP: ${String.format("%.1f", s.maxMegapixels)} MP | HiRes: ${s.highResJpegSize ?: "none"}")
-            sb.appendLine("  Preview: ${s.bestPreviewSize} | 60fps: ${s.fps60Range ?: "paced"} | MinFocus: ${s.minFocusDistance}")
-            sb.appendLine("  RAW HW Zoom: ${String.format("%.1f", s.maxHardwareZoom)}x (Capped to ${quirks.maxSafeHardwareZoom}x)")
-            sb.appendLine("  RAW:${s.supportsRaw} EIS:${s.supportsEis} OIS:${s.supportsOis} Manual:${s.supportsManualSensor}")
+            sb.appendLine("  Max MP: ${String.format("%.1f", s.maxMegapixels)} | RAW:${s.supportsRaw} Manual:${s.supportsManualSensor}")
+            sb.appendLine("  60fps: ${s.fps60Range ?: "paced"} | MinFocus: ${s.minFocusDistance}")
+            sb.appendLine("  OEM Ext: $ext")
         }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.inspector_title)
-            .setMessage(sb.toString())
-            .setPositiveButton("OK", null)
-            .show()
+        AlertDialog.Builder(this).setTitle(R.string.inspector_title).setMessage(sb.toString()).setPositiveButton("OK", null).show()
     }
 
     override fun onCameraOpened(sensor: CameraSensorProfile, streamMode: String) {
         activeStreamMode = streamMode
         durabilityGuard.markFrameAlive()
         runOnUiThread {
-            binding.btnHiRes.text = if (useHighResRaw50Mp && sensor.highResJpegSize != null) {
-                "${sensor.maxMegapixels.roundToInt()}MP"
-            } else "2K NR"
+            binding.btnHiRes.text = if (useHighResRaw50Mp && sensor.highResJpegSize != null) "${sensor.maxMegapixels.roundToInt()}MP" else "2K NR"
+            updateModePanels()
             updateStatusBadge()
         }
     }
@@ -1059,6 +1268,24 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         lightSensorEngine.updateCameraTelemetry(iso, exposureNs)
     }
 
+    override fun onFocusStateChanged(locked: Boolean, success: Boolean) {
+        runOnUiThread {
+            binding.focusOverlay.focusLockedBadge = when {
+                locked && success -> "AF LOCK"
+                locked -> "AF TRY"
+                else -> null
+            }
+        }
+    }
+
+    override fun onRawDngCaptured(dngBytes: ByteArray, sensor: CameraSensorProfile) {
+        processingExecutor.execute {
+            SaraviMediaStore.saveDngBytes(this, dngBytes, if (sensor.isFrontFacing) "SARAVI_S_RAW" else "SARAVI_R_RAW")
+            refreshGalleryThumbnail()
+            runOnUiThread { Toast.makeText(this, getString(R.string.dng_saved), Toast.LENGTH_SHORT).show() }
+        }
+    }
+
     override fun onRawJpegCaptured(bytes: ByteArray, sensor: CameraSensorProfile) {
         val split = cameraEngine.lensCoordinator.splitZoom(sensor, currentUiZoom)
         val rawDirect = useHighResRaw50Mp && sensor.highResJpegSize != null &&
@@ -1067,23 +1294,14 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
         val wantsBokeh = currentMode == CaptureMode.PORTRAIT ||
             currentMode == CaptureMode.CINEMATIC ||
             focusEngine.focusPlaneMode != FocusPlaneMode.AUTO_SUBJECT
-        val bokeh = if (wantsBokeh) focusEngine.bokehStrength else 0f
-        val styleParams = MultiFrameEngine.StyleParams(
-            tone = styleTone,
-            color = styleColor,
-            warmth = styleWarmth,
-            isLogFlat = currentStylePreset.isLogFlat,
-            isMonochrome = currentStylePreset.isMonochrome
-        )
+        val bokeh = if (wantsBokeh && focusEngine.apertureF < 15.5f) focusEngine.bokehStrength else 0f
+        val styleParams = MultiFrameEngine.StyleParams(styleTone, styleColor, styleWarmth, currentStylePreset.isLogFlat, currentStylePreset.isMonochrome)
         val effMirror = (sensor.isFrontFacing && SaraviQuirks.activeProfile.mirrorSelfieOutputByDefault) xor mirrorEnabled
+
         processingExecutor.execute {
             try {
                 if (rawDirect) {
-                    SaraviMediaStore.saveRawJpegBytes(
-                        this,
-                        bytes,
-                        prefix = if (sensor.isFrontFacing) "SARAVI_SELFIE_HI" else "SARAVI_REAR_50MP"
-                    )
+                    SaraviMediaStore.saveRawJpegBytes(this, bytes, prefix = if (sensor.isFrontFacing) "SARAVI_SELFIE_HI" else "SARAVI_REAR_50MP")
                 } else {
                     val bmp = MultiFrameEngine.enhanceJpegTo2K(
                         jpegBytes = bytes,
@@ -1098,29 +1316,32 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
                         focusPlaneMode = focusEngine.focusPlaneMode,
                         focusDistance = focusEngine.currentFocusDistance,
                         focusX = focusEngine.currentX,
-                        focusY = focusEngine.currentY
+                        focusY = focusEngine.currentY,
+                        aiMask = latestAiMask,
+                        maskW = latestAiMaskW,
+                        maskH = latestAiMaskH,
+                        tapColorR = tapColorR,
+                        tapColorG = tapColorG,
+                        tapColorB = tapColorB
                     )
-                    SaraviMediaStore.saveBitmapJpeg(
-                        this,
-                        bmp,
-                        prefix = if (sensor.isFrontFacing) "SARAVI_2K_SELFIE" else "SARAVI_2K_REAR"
-                    )
+                    SaraviMediaStore.saveBitmapJpeg(this, bmp, prefix = if (sensor.isFrontFacing) "SARAVI_2K_SELFIE" else "SARAVI_2K_REAR")
                     bmp.recycle()
                 }
                 refreshGalleryThumbnail()
                 runOnUiThread {
-                    Toast.makeText(this, getString(R.string.saved_media), Toast.LENGTH_SHORT).show()
+                    if (burstRemaining <= 0) Toast.makeText(this, getString(R.string.saved_media), Toast.LENGTH_SHORT).show()
                 }
             } catch (t: Throwable) {
                 try {
                     SaraviMediaStore.saveRawJpegBytes(this, bytes, "SARAVI_RAW")
                     refreshGalleryThumbnail()
-                    runOnUiThread { Toast.makeText(this, "Saved raw (${t.message})", Toast.LENGTH_SHORT).show() }
-                } catch (_: Throwable) {
-                    runOnUiThread { Toast.makeText(this, "Save failed: ${t.message}", Toast.LENGTH_LONG).show() }
-                }
+                } catch (_: Throwable) {}
             } finally {
                 shutterBusy.set(false)
+                if (burstRemaining > 0) {
+                    burstRemaining--
+                    uiHandler.postDelayed({ triggerPhotoCapture() }, 180L)
+                }
             }
         }
     }
@@ -1145,11 +1366,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener {
             needed.add(Manifest.permission.READ_MEDIA_IMAGES)
             needed.add(Manifest.permission.READ_MEDIA_VIDEO)
         }
-        val missing = needed.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) {
-            permLauncher.launch(missing.toTypedArray())
-        }
+        val missing = needed.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) permLauncher.launch(missing.toTypedArray())
     }
 }
