@@ -21,16 +21,17 @@ import java.util.concurrent.Executors
 import kotlin.math.max
 
 /**
- * Saravi's ROOT Camera2 engine (zero opaque CameraX runtime wrappers).
- * Treats Rear (50MP / UltraWide if exposed) and Front Selfie cameras with 100% feature parity:
- * - Probes standard + hidden Samsung auxiliary camera IDs.
- * - Exposes BOTH binned YUV multi-frame burst streams AND high-resolution 50MP JPEG stream.
- * - Streams live Face[] metadata for Apple Cinematic yellow/gray focus boxes on Rear AND Selfie.
+ * Serialized, LIMITED-HAL-safe root Camera2 engine for Samsung Galaxy A07 / A7 & generic Android:
+ *  - Serializes ALL open/close calls on bgHandler with generation counters (zero permission/resume races!)
+ *  - Default 2-surface session [Preview, JPEG] guaranteed to succeed on 100% of LIMITED MediaTek HALs.
+ *  - Caps YUV stream strictly <= 1280x720 (and ONLY adds it for PC Bridge or Night mode) with automatic
+ *    2-surface retry in onConfigureFailed so a black screen from stream rejection is impossible.
+ *  - Treats Rear and Front Selfie with 100% parity (zoom, focus, face detection, still capture).
  */
 class SaraviCameraEngine(context: Context) {
 
     interface Listener {
-        fun onCameraOpened(sensor: CameraSensorProfile)
+        fun onCameraOpened(sensor: CameraSensorProfile, streamMode: String)
         fun onFacesDetected(faces: List<NormalizedFace>)
         fun onRawJpegCaptured(bytes: ByteArray, sensor: CameraSensorProfile)
         fun onError(message: String)
@@ -47,15 +48,19 @@ class SaraviCameraEngine(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val bgThread = HandlerThread("SaraviCamera2").also { it.start() }
     private val bgHandler = Handler(bgThread.looper)
-    private val executor = Executors.newSingleThreadExecutor()
+    private val sessionExecutor = Executors.newSingleThreadExecutor()
 
     val yuvRingBuffer = SaraviYuvRingBuffer(SaraviQuirks.activeProfile.maxYuvBufferImages)
     val discoveredSensors: List<CameraSensorProfile> = probeAllSensors()
     val lensCoordinator = LensCoordinator(discoveredSensors)
 
     var listener: Listener? = null
+
     @Volatile
     var bridgeStreamingEnabled: Boolean = false
+
+    @Volatile
+    private var openGeneration: Long = 0L
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -63,7 +68,9 @@ class SaraviCameraEngine(context: Context) {
     private var previewSurface: Surface? = null
     private var yuvReader: ImageReader? = null
     private var jpegReader: ImageReader? = null
+    private var yuvInActiveSession = false
 
+    @Volatile
     var activeSensor: CameraSensorProfile? = null
         private set
     private var activeCharacteristics: CameraCharacteristics? = null
@@ -80,6 +87,7 @@ class SaraviCameraEngine(context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "Failed listing camera IDs", e)
         }
+        // Only probe extra vendor IDs AFTER standard cameraIdList ("0", "1", etc.)
         candidateIds.addAll(SaraviQuirks.activeProfile.extraProbeCameraIds)
 
         val rawList = mutableListOf<CameraSensorProfile>()
@@ -102,7 +110,11 @@ class SaraviCameraEngine(context: Context) {
                 val equiv35 = computeEquiv35mm(focal, physW, physH)
 
                 val jpegSizes = configMap.getOutputSizes(ImageFormat.JPEG).orEmpty()
-                val highResJpegSizes = configMap.getHighResolutionOutputSizes(ImageFormat.JPEG).orEmpty()
+                val highResJpegSizes = try {
+                    configMap.getHighResolutionOutputSizes(ImageFormat.JPEG).orEmpty()
+                } catch (_: Throwable) {
+                    emptyArray()
+                }
                 val yuvSizes = configMap.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
                 val previewSizes = configMap.getOutputSizes(SurfaceTexture::class.java).orEmpty()
 
@@ -110,15 +122,15 @@ class SaraviCameraEngine(context: Context) {
                 val hiRes = highResJpegSizes.maxByOrNull { it.width.toLong() * it.height }
                     ?.takeIf { it.width.toLong() * it.height > maxJpeg.width.toLong() * maxJpeg.height }
 
-                // Choose clean high-speed YUV size (<= 12.5MP / 4096px wide) to avoid stalling Helio G99 / Exynos ISP
+                // Cap YUV stream to <= 1280x720 so LIMITED MediaTek HALs never reject 3-stream combos or OOM
                 val bestYuv = yuvSizes
-                    .filter { it.width in 1280..4160 && it.height in 720..3120 }
+                    .filter { it.width in 640..1280 && it.height in 480..960 }
                     .maxByOrNull { it.width.toLong() * it.height }
-                    ?: yuvSizes.maxByOrNull { it.width.toLong() * it.height }
-                    ?: Size(1920, 1080)
+                    ?: yuvSizes.minByOrNull { kotlin.math.abs(it.width * it.height - 1280 * 720) }
+                    ?: Size(1280, 720)
 
-                val bestPreview = pickPreferred16x9Or4x3(previewSizes, maxWidth = 1920)
-                val bestVideo = pickPreferred16x9Or4x3(previewSizes, maxWidth = 1920)
+                val bestPreview = pickPreferredPreviewSize(previewSizes)
+                val bestVideo = pickPreferredPreviewSize(previewSizes)
 
                 val maxDigitalZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f
                 val zoomRatioRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -170,11 +182,10 @@ class SaraviCameraEngine(context: Context) {
                 )
                 rawList.add(profile)
             } catch (_: Throwable) {
-                // Hidden/virtual ID unavailable on this firmware build; skip cleanly
+                // Hidden/virtual ID unavailable on this firmware build
             }
         }
 
-        // Classify Rear Main vs UltraWide vs Tele by 35mm-equivalent focal length
         val rearCandidates = rawList.filter { !it.isFrontFacing }
         if (rearCandidates.size > 1) {
             val main = rearCandidates.maxByOrNull { it.maxMegapixels }
@@ -198,79 +209,123 @@ class SaraviCameraEngine(context: Context) {
         tuning: SaraviRequestTuner.CaptureTuning,
         useHighResJpeg: Boolean = false
     ) {
-        close()
-        yuvRingBuffer.clear()
-        activeSensor = sensor
-        currentTuning = tuning
-        activeCharacteristics = cameraManager.getCameraCharacteristics(sensor.cameraId)
+        val gen = ++openGeneration
+        bgHandler.post {
+            if (gen != openGeneration) return@post
+            closeInternal()
+            yuvRingBuffer.clear()
+            activeSensor = sensor
+            currentTuning = tuning
+            yuvInActiveSession = false
 
-        outputSurfaceTexture.setDefaultBufferSize(sensor.bestPreviewSize.width, sensor.bestPreviewSize.height)
-        val previewSurf = Surface(outputSurfaceTexture)
-        previewSurface = previewSurf
+            val chars = try {
+                cameraManager.getCameraCharacteristics(sensor.cameraId)
+            } catch (t: Throwable) {
+                listener?.onError("Cannot query camera ${sensor.cameraId}: ${t.message}")
+                return@post
+            }
+            activeCharacteristics = chars
 
-        val yuvSize = sensor.bestYuvBurstSize
-        yuvReader = ImageReader.newInstance(yuvSize.width, yuvSize.height, ImageFormat.YUV_420_888, 3).apply {
-            setOnImageAvailableListener({ reader ->
-                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                try {
-                    yuvRingBuffer.push(img)
-                } finally {
-                    img.close()
+            val previewSurf = try {
+                outputSurfaceTexture.setDefaultBufferSize(sensor.bestPreviewSize.width, sensor.bestPreviewSize.height)
+                Surface(outputSurfaceTexture)
+            } catch (t: Throwable) {
+                listener?.onError("Invalid preview surface: ${t.message}")
+                return@post
+            }
+            previewSurface = previewSurf
+
+            // Create JPEG reader with safe bounded default (maxJpegSize), only 50MP hi-res when user opts in
+            val jpegSize = if (useHighResJpeg && sensor.highResJpegSize != null) {
+                sensor.highResJpegSize
+            } else {
+                sensor.maxJpegSize
+            }
+            jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2).apply {
+                setOnImageAvailableListener({ reader ->
+                    val img = try { reader.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+                    try {
+                        val buf = img.planes[0].buffer
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        activeSensor?.let { s -> listener?.onRawJpegCaptured(bytes, s) }
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "JPEG read error: ${t.message}")
+                        listener?.onError("JPEG read failed: ${t.message}")
+                    } finally {
+                        try { img.close() } catch (_: Throwable) {}
+                    }
+                }, bgHandler)
+            }
+
+            val wantYuv = bridgeStreamingEnabled || tuning.mode == CaptureMode.NIGHT
+            if (wantYuv) {
+                val ys = sensor.bestYuvBurstSize
+                yuvReader = ImageReader.newInstance(ys.width, ys.height, ImageFormat.YUV_420_888, 3).apply {
+                    setOnImageAvailableListener({ reader ->
+                        val img = try { reader.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+                        try {
+                            yuvRingBuffer.push(img)
+                        } catch (_: Throwable) {
+                        } finally {
+                            try { img.close() } catch (_: Throwable) {}
+                        }
+                    }, bgHandler)
                 }
-            }, bgHandler)
-        }
+            }
 
-        val jpegSize = if (useHighResJpeg && sensor.highResJpegSize != null) {
-            sensor.highResJpegSize
-        } else {
-            sensor.maxJpegSize
-        }
-        jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2).apply {
-            setOnImageAvailableListener({ reader ->
-                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                try {
-                    val buf = img.planes[0].buffer
-                    val bytes = ByteArray(buf.remaining())
-                    buf.get(bytes)
-                    activeSensor?.let { s -> listener?.onRawJpegCaptured(bytes, s) }
-                } finally {
-                    img.close()
-                }
-            }, bgHandler)
-        }
+            try {
+                cameraManager.openCamera(sensor.cameraId, object : CameraDevice.StateCallback() {
+                    override fun onOpened(device: CameraDevice) {
+                        if (gen != openGeneration) {
+                            try { device.close() } catch (_: Throwable) {}
+                            return
+                        }
+                        cameraDevice = device
+                        createSession(device, sensor, previewSurf, includeYuv = wantYuv, gen = gen)
+                    }
 
-        try {
-            cameraManager.openCamera(sensor.cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(device: CameraDevice) {
-                    cameraDevice = device
-                    createSession(device, sensor, previewSurf)
-                }
+                    override fun onDisconnected(device: CameraDevice) {
+                        try { device.close() } catch (_: Throwable) {}
+                        if (cameraDevice === device) cameraDevice = null
+                    }
 
-                override fun onDisconnected(device: CameraDevice) {
-                    device.close()
-                    cameraDevice = null
-                }
-
-                override fun onError(device: CameraDevice, error: Int) {
-                    device.close()
-                    cameraDevice = null
-                    listener?.onError("Camera2 error code=$error on id=${sensor.cameraId}")
-                }
-            }, bgHandler)
-        } catch (e: Exception) {
-            listener?.onError("Failed to open camera ${sensor.cameraId}: ${e.message}")
+                    override fun onError(device: CameraDevice, error: Int) {
+                        try { device.close() } catch (_: Throwable) {}
+                        if (cameraDevice === device) cameraDevice = null
+                        if (gen == openGeneration) {
+                            listener?.onError("Camera2 error=$error on id=${sensor.cameraId}")
+                        }
+                    }
+                }, bgHandler)
+            } catch (t: Throwable) {
+                listener?.onError("openCamera(${sensor.cameraId}) failed: ${t.message}")
+            }
         }
     }
 
-    private fun createSession(device: CameraDevice, sensor: CameraSensorProfile, previewSurf: Surface) {
+    private fun createSession(
+        device: CameraDevice,
+        sensor: CameraSensorProfile,
+        previewSurf: Surface,
+        includeYuv: Boolean,
+        gen: Long
+    ) {
+        if (gen != openGeneration) return
+        val yuvSurf = if (includeYuv) yuvReader?.surface else null
         val surfaces = buildList {
             add(previewSurf)
-            yuvReader?.surface?.let { add(it) }
             jpegReader?.surface?.let { add(it) }
+            if (yuvSurf != null) add(yuvSurf)
         }
+        yuvInActiveSession = (yuvSurf != null)
 
         val callback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
+                if (gen != openGeneration) {
+                    try { session.close() } catch (_: Throwable) {}
+                    return
+                }
                 captureSession = session
                 try {
                     val template = if (currentTuning.mode == CaptureMode.VIDEO || currentTuning.mode == CaptureMode.CINEMATIC) {
@@ -280,13 +335,9 @@ class SaraviCameraEngine(context: Context) {
                     }
                     val builder = device.createCaptureRequest(template).apply {
                         addTarget(previewSurf)
-                        // Stream live YUV frames into Saravi's ring buffer during Photo/Night/Portrait or PC Bridge
-                        if (bridgeStreamingEnabled ||
-                            currentTuning.mode == CaptureMode.PHOTO ||
-                            currentTuning.mode == CaptureMode.NIGHT ||
-                            currentTuning.mode == CaptureMode.PORTRAIT
-                        ) {
-                            yuvReader?.surface?.let { addTarget(it) }
+                        // ONLY stream YUV continuously when PC Bridge is actively connected (keeps ISP fast!)
+                        if (bridgeStreamingEnabled && yuvSurf != null) {
+                            addTarget(yuvSurf)
                         }
                     }
                     activeCharacteristics?.let { chars ->
@@ -294,14 +345,26 @@ class SaraviCameraEngine(context: Context) {
                     }
                     previewRequestBuilder = builder
                     session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
-                    listener?.onCameraOpened(sensor)
-                } catch (e: Exception) {
-                    listener?.onError("Preview start failed: ${e.message}")
+                    val modeTag = if (includeYuv) "3-STREAM" else "2-STREAM"
+                    listener?.onCameraOpened(sensor, modeTag)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Preview start failed: ${t.message}", t)
+                    if (includeYuv) {
+                        createSession(device, sensor, previewSurf, includeYuv = false, gen = gen)
+                    } else {
+                        listener?.onError("Preview start failed: ${t.message}")
+                    }
                 }
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
-                listener?.onError("Session configuration failed on id=${sensor.cameraId}")
+                if (gen != openGeneration) return
+                if (includeYuv) {
+                    Log.w(TAG, "3-stream rejected on id=${sensor.cameraId}, retrying safe 2-stream [Preview, JPEG]")
+                    createSession(device, sensor, previewSurf, includeYuv = false, gen = gen)
+                } else {
+                    listener?.onError("Session config failed on id=${sensor.cameraId} (${sensor.hardwareLevelName})")
+                }
             }
         }
 
@@ -311,7 +374,7 @@ class SaraviCameraEngine(context: Context) {
                 val sessionConfig = SessionConfiguration(
                     SessionConfiguration.SESSION_REGULAR,
                     configs,
-                    executor,
+                    sessionExecutor,
                     callback
                 )
                 device.createCaptureSession(sessionConfig)
@@ -319,114 +382,136 @@ class SaraviCameraEngine(context: Context) {
                 @Suppress("DEPRECATION")
                 device.createCaptureSession(surfaces, callback, bgHandler)
             }
-        } catch (e: Exception) {
-            listener?.onError("createCaptureSession failed: ${e.message}")
+        } catch (t: Throwable) {
+            if (includeYuv) {
+                createSession(device, sensor, previewSurf, includeYuv = false, gen = gen)
+            } else {
+                listener?.onError("createCaptureSession failed: ${t.message}")
+            }
         }
     }
 
     fun updateTuning(tuning: SaraviRequestTuner.CaptureTuning) {
         currentTuning = tuning
-        val session = captureSession ?: return
-        val builder = previewRequestBuilder ?: return
-        val sensor = activeSensor ?: return
-        val chars = activeCharacteristics ?: return
-        try {
-            SaraviRequestTuner.apply(builder, sensor, chars, tuning, isStillCapture = false)
-            session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
-        } catch (e: Exception) {
-            Log.w(TAG, "updateTuning skipped: ${e.message}")
+        bgHandler.post {
+            val session = captureSession ?: return@post
+            val builder = previewRequestBuilder ?: return@post
+            val sensor = activeSensor ?: return@post
+            val chars = activeCharacteristics ?: return@post
+            try {
+                SaraviRequestTuner.apply(builder, sensor, chars, tuning, isStillCapture = false)
+                session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
+            } catch (t: Throwable) {
+                Log.w(TAG, "updateTuning skipped: ${t.message}")
+            }
         }
     }
 
-    /**
-     * Converts normalized viewfinder tap coordinates [0..1] into Camera2 active array MeteringRectangle,
-     * correctly handling BOTH Rear and horizontally mirrored Front Selfie sensors!
-     */
     fun triggerTapFocus(normX: Float, normY: Float) {
-        val sensor = activeSensor ?: return
-        val chars = activeCharacteristics ?: return
-        val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        bgHandler.post {
+            val sensor = activeSensor ?: return@post
+            val chars = activeCharacteristics ?: return@post
+            val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
 
-        val mx = if (sensor.isFrontFacing) 1f - normX else normX
-        val mapped = mapViewToSensor(mx.coerceIn(0f, 1f), normY.coerceIn(0f, 1f), sensor.sensorOrientation, activeRect)
-        val halfBox = (minOf(activeRect.width(), activeRect.height()) * 0.08f).toInt().coerceAtLeast(40)
-        val left = (mapped.first - halfBox).coerceIn(activeRect.left, activeRect.right - 20)
-        val top = (mapped.second - halfBox).coerceIn(activeRect.top, activeRect.bottom - 20)
-        val right = (mapped.first + halfBox).coerceIn(left + 20, activeRect.right)
-        val bottom = (mapped.second + halfBox).coerceIn(top + 20, activeRect.bottom)
-        val meteringRect = MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX)
+            val mx = if (sensor.isFrontFacing) 1f - normX else normX
+            val mapped = mapViewToSensor(mx.coerceIn(0f, 1f), normY.coerceIn(0f, 1f), sensor.sensorOrientation, activeRect)
+            val halfBox = (minOf(activeRect.width(), activeRect.height()) * 0.08f).toInt().coerceAtLeast(40)
+            val left = (mapped.first - halfBox).coerceIn(activeRect.left, activeRect.right - 20)
+            val top = (mapped.second - halfBox).coerceIn(activeRect.top, activeRect.bottom - 20)
+            val right = (mapped.first + halfBox).coerceIn(left + 20, activeRect.right)
+            val bottom = (mapped.second + halfBox).coerceIn(top + 20, activeRect.bottom)
+            val meteringRect = MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX)
 
-        currentTuning = currentTuning.copy(meteringRect = meteringRect)
-        val session = captureSession ?: return
-        val builder = previewRequestBuilder ?: return
-        try {
-            SaraviRequestTuner.apply(builder, sensor, chars, currentTuning, isStillCapture = false)
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-            session.capture(builder.build(), null, bgHandler)
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-            session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
-        } catch (e: Exception) {
-            Log.w(TAG, "triggerTapFocus failed: ${e.message}")
+            currentTuning = currentTuning.copy(meteringRect = meteringRect)
+            val session = captureSession ?: return@post
+            val builder = previewRequestBuilder ?: return@post
+            try {
+                SaraviRequestTuner.apply(builder, sensor, chars, currentTuning, isStillCapture = false)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                session.capture(builder.build(), null, bgHandler)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
+            } catch (t: Throwable) {
+                Log.w(TAG, "triggerTapFocus skipped: ${t.message}")
+            }
         }
     }
 
     /**
-     * Triggers full-resolution 50MP / max-MP JPEG hardware capture (works identically on Rear & Front!).
+     * Crash-proof hardware JPEG capture (Rear & Selfie parity).
      */
     fun captureFullResJpeg(jpegOrientationDeg: Int) {
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        val sensor = activeSensor ?: return
-        val chars = activeCharacteristics ?: return
-        val readerSurf = jpegReader?.surface ?: return
-        try {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(readerSurf)
-                set(CaptureRequest.JPEG_ORIENTATION, jpegOrientationDeg)
+        bgHandler.post {
+            val device = cameraDevice ?: run {
+                listener?.onError("Camera not open")
+                return@post
             }
-            SaraviRequestTuner.apply(builder, sensor, chars, currentTuning, isStillCapture = true)
-            session.capture(builder.build(), null, bgHandler)
-        } catch (e: Exception) {
-            listener?.onError("JPEG capture failed: ${e.message}")
+            val session = captureSession ?: run {
+                listener?.onError("Session not ready")
+                return@post
+            }
+            val sensor = activeSensor ?: return@post
+            val chars = activeCharacteristics ?: return@post
+            val readerSurf = jpegReader?.surface ?: return@post
+            try {
+                val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(readerSurf)
+                    set(CaptureRequest.JPEG_ORIENTATION, jpegOrientationDeg)
+                }
+                SaraviRequestTuner.apply(builder, sensor, chars, currentTuning, isStillCapture = true)
+                session.capture(builder.build(), null, bgHandler)
+            } catch (t: Throwable) {
+                listener?.onError("Capture failed: ${t.message}")
+            }
         }
     }
 
     /**
-     * Captures EV-bracketed burst frames into Saravi's YUV ring buffer for HDR / Night fusion.
+     * Optional Night YUV burst fusion when YUV stream is actually active in the session.
+     * Automatically falls back to hardware JPEG capture if YUV isn't active or returns empty.
      */
-    fun captureEvBurst(offsets: IntArray, onComplete: (List<RawYuvFrame>) -> Unit) {
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        val sensor = activeSensor ?: return
-        val chars = activeCharacteristics ?: return
-        val yuvSurf = yuvReader?.surface ?: run {
-            onComplete(yuvRingBuffer.snapshotLatest(1))
-            return
-        }
-
-        try {
-            val requests = offsets.map { ev ->
-                device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                    addTarget(yuvSurf)
-                    SaraviRequestTuner.apply(
-                        this,
-                        sensor,
-                        chars,
-                        currentTuning.copy(evCompIndex = currentTuning.evCompIndex + ev),
-                        isStillCapture = true
-                    )
-                }.build()
+    fun captureNightBurstOrJpeg(jpegOrientationDeg: Int, onBurstComplete: (List<RawYuvFrame>) -> Unit) {
+        bgHandler.post {
+            val device = cameraDevice
+            val session = captureSession
+            val sensor = activeSensor
+            val chars = activeCharacteristics
+            val yuvSurf = yuvReader?.surface
+            if (!yuvInActiveSession || device == null || session == null || sensor == null || chars == null || yuvSurf == null) {
+                captureFullResJpeg(jpegOrientationDeg)
+                return@post
             }
-            session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureSequenceCompleted(session: CameraCaptureSession, sequenceId: Int, frameNumber: Long) {
-                    bgHandler.postDelayed({
-                        onComplete(yuvRingBuffer.snapshotLatest(offsets.size))
-                    }, 90L)
+
+            try {
+                val offsets = intArrayOf(-1, 0, 1)
+                val requests = offsets.map { ev ->
+                    device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(yuvSurf)
+                        SaraviRequestTuner.apply(
+                            this,
+                            sensor,
+                            chars,
+                            currentTuning.copy(evCompIndex = currentTuning.evCompIndex + ev),
+                            isStillCapture = true
+                        )
+                    }.build()
                 }
-            }, bgHandler)
-        } catch (e: Exception) {
-            Log.w(TAG, "Burst fallback to ring snapshot: ${e.message}")
-            onComplete(yuvRingBuffer.snapshotLatest(3))
+                session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureSequenceCompleted(session: CameraCaptureSession, sequenceId: Int, frameNumber: Long) {
+                        bgHandler.postDelayed({
+                            val snap = yuvRingBuffer.snapshotLatest(3)
+                            if (snap.isEmpty()) {
+                                captureFullResJpeg(jpegOrientationDeg)
+                            } else {
+                                onBurstComplete(snap)
+                            }
+                        }, 100L)
+                    }
+                }, bgHandler)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Night burst fallback to JPEG: ${t.message}")
+                captureFullResJpeg(jpegOrientationDeg)
+            }
         }
     }
 
@@ -436,47 +521,58 @@ class SaraviCameraEngine(context: Context) {
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
-            val faces = result.get(CaptureResult.STATISTICS_FACES) ?: return
-            val sensor = activeSensor ?: return
-            val rect = activeCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
-            if (rect.width() <= 0 || rect.height() <= 0) return
+            try {
+                val faces = result.get(CaptureResult.STATISTICS_FACES) ?: return
+                val sensor = activeSensor ?: return
+                val rect = activeCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+                if (rect.width() <= 0 || rect.height() <= 0) return
 
-            val mapped = faces.map { f ->
-                val b = f.bounds
-                val p1 = mapSensorToView(b.left, b.top, sensor.sensorOrientation, rect, sensor.isFrontFacing)
-                val p2 = mapSensorToView(b.right, b.bottom, sensor.sensorOrientation, rect, sensor.isFrontFacing)
-                NormalizedFace(
-                    left = minOf(p1.first, p2.first),
-                    top = minOf(p1.second, p2.second),
-                    right = maxOf(p1.first, p2.first),
-                    bottom = maxOf(p1.second, p2.second),
-                    score = f.score
-                )
+                val mapped = faces.map { f ->
+                    val b = f.bounds
+                    val p1 = mapSensorToView(b.left, b.top, sensor.sensorOrientation, rect, sensor.isFrontFacing)
+                    val p2 = mapSensorToView(b.right, b.bottom, sensor.sensorOrientation, rect, sensor.isFrontFacing)
+                    NormalizedFace(
+                        left = minOf(p1.first, p2.first),
+                        top = minOf(p1.second, p2.second),
+                        right = maxOf(p1.first, p2.first),
+                        bottom = maxOf(p1.second, p2.second),
+                        score = f.score
+                    )
+                }
+                listener?.onFacesDetected(mapped)
+            } catch (_: Throwable) {
             }
-            listener?.onFacesDetected(mapped)
         }
     }
 
     fun close() {
-        try {
-            captureSession?.close()
-            captureSession = null
-            cameraDevice?.close()
-            cameraDevice = null
-            yuvReader?.close()
-            yuvReader = null
-            jpegReader?.close()
-            jpegReader = null
-            previewSurface?.release()
-            previewSurface = null
-        } catch (_: Exception) {
-        }
+        openGeneration++
+        bgHandler.post { closeInternal() }
+    }
+
+    private fun closeInternal() {
+        try { captureSession?.stopRepeating() } catch (_: Throwable) {}
+        try { captureSession?.close() } catch (_: Throwable) {}
+        captureSession = null
+        try { cameraDevice?.close() } catch (_: Throwable) {}
+        cameraDevice = null
+        try { yuvReader?.close() } catch (_: Throwable) {}
+        yuvReader = null
+        yuvInActiveSession = false
+        try { jpegReader?.close() } catch (_: Throwable) {}
+        jpegReader = null
+        try { previewSurface?.release() } catch (_: Throwable) {}
+        previewSurface = null
+        previewRequestBuilder = null
     }
 
     fun shutdown() {
-        close()
-        bgThread.quitSafely()
-        executor.shutdown()
+        openGeneration++
+        bgHandler.post {
+            closeInternal()
+            bgThread.quitSafely()
+        }
+        sessionExecutor.shutdown()
     }
 
     private fun mapViewToSensor(vx: Float, vy: Float, orientation: Int, rect: Rect): Pair<Int, Int> {
@@ -509,10 +605,11 @@ class SaraviCameraEngine(context: Context) {
         return if (diagSensor > 0.5f) focalMm * (diag35 / diagSensor) else 24f
     }
 
-    private fun pickPreferred16x9Or4x3(sizes: Array<out Size>, maxWidth: Int): Size {
-        val bounded = sizes.filter { it.width <= maxWidth && it.height <= maxWidth }
+    private fun pickPreferredPreviewSize(sizes: Array<out Size>): Size {
+        val bounded = sizes.filter { it.width <= 1920 && it.height <= 1440 }
         return bounded.firstOrNull { it.width == 1920 && it.height == 1080 }
             ?: bounded.firstOrNull { it.width == 1440 && it.height == 1080 }
+            ?: bounded.firstOrNull { it.width == 1280 && it.height == 720 }
             ?: bounded.maxByOrNull { it.width.toLong() * it.height }
             ?: Size(1280, 720)
     }

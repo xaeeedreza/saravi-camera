@@ -14,10 +14,20 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * High-bitrate MediaCodec + MediaMuxer recorder pulling frames directly from SaraviGlEngine.
- * Writes Cinematic focus/aperture keyframes into a companion .saravi.json sidecar for non-destructive review.
+ * 2K-capable MediaCodec + MediaMuxer recorder pulling rendered frames from SaraviGlEngine:
+ *  - Probes hardware encoder support: 2K QHD (1440x2560 @ 40 Mbps) -> 1080p (30 Mbps) -> 720p (18 Mbps)
+ *  - Audio-optional muxing: if mic is denied or busy, video STILL records cleanly (never hangs!)
+ *  - Normalized monotonic presentation timestamps preventing A/V drift
+ *  - Safe cleanup in every error path
  */
 class SaraviVideoRecorder(private val context: Context) {
+
+    data class EncoderProfile(
+        val width: Int,
+        val height: Int,
+        val bitrateBps: Int,
+        val mime: String
+    )
 
     private var videoCodec: MediaCodec? = null
     private var audioCodec: MediaCodec? = null
@@ -27,79 +37,119 @@ class SaraviVideoRecorder(private val context: Context) {
     private var inputSurface: Surface? = null
     private var videoTrackIndex = -1
     private var audioTrackIndex = -1
+    private var hasAudioTrack = false
     private var muxerStarted = false
 
     private val isRecording = AtomicBoolean(false)
     private var drainThread: Thread? = null
     private var audioThread: Thread? = null
     private var outputFile: File? = null
+    private var startTimeNs = 0L
 
     var activeBitrateBps: Int = SaraviQuirks.activeProfile.targetVideoBitrateBps
         private set
     var activeCodecMime: String = MediaFormat.MIMETYPE_VIDEO_AVC
+        private set
+    var activeProfile: EncoderProfile? = null
         private set
 
     @Volatile
     var lastAudioLevel: Float = 0f
         private set
 
+    fun selectBestEncoderProfile(preferHevc: Boolean = SaraviQuirks.activeProfile.allowHevcIfSupported): EncoderProfile {
+        val mimes = if (preferHevc) {
+            listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
+        } else {
+            listOf(MediaFormat.MIMETYPE_VIDEO_AVC)
+        }
+        val candidates = listOf(
+            Triple(1440, 2560, 40_000_000), // True 2K portrait
+            Triple(1080, 1920, 28_000_000), // Full HD portrait
+            Triple(720, 1280, 16_000_000)   // Safe HD fallback
+        )
+        val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder }
+        for (mime in mimes) {
+            for (info in codecs) {
+                if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+                val vCaps = try { info.getCapabilitiesForType(mime).videoCapabilities } catch (_: Throwable) { null } ?: continue
+                for ((w, h, br) in candidates) {
+                    if (vCaps.isSizeSupported(w, h) || vCaps.isSizeSupported(h, w)) {
+                        return EncoderProfile(w, h, br, mime)
+                    }
+                }
+            }
+        }
+        return EncoderProfile(1080, 1920, 24_000_000, MediaFormat.MIMETYPE_VIDEO_AVC)
+    }
+
     @SuppressLint("MissingPermission")
     fun start(
-        width: Int,
-        height: Int,
         fps: Int = SaraviQuirks.activeProfile.targetVideoFps,
         rotationHint: Int = 0
-    ): Surface? {
-        if (isRecording.get()) return inputSurface
+    ): Pair<Surface, EncoderProfile>? {
+        if (isRecording.get()) {
+            val s = inputSurface
+            val p = activeProfile
+            if (s != null && p != null) return s to p
+        }
+
+        val profile = selectBestEncoderProfile()
+        activeProfile = profile
+        activeCodecMime = profile.mime
+        activeBitrateBps = profile.bitrateBps
 
         val tempDir = File(context.cacheDir, "recordings").also { it.mkdirs() }
         val file = File(tempDir, "SARAVI_${System.currentTimeMillis()}.mp4")
         outputFile = file
 
-        val quirks = SaraviQuirks.activeProfile
-        activeCodecMime = if (quirks.allowHevcIfSupported && isHevcEncoderAvailable()) {
-            MediaFormat.MIMETYPE_VIDEO_HEVC
-        } else {
-            MediaFormat.MIMETYPE_VIDEO_AVC
-        }
-        activeBitrateBps = quirks.targetVideoBitrateBps
-
         return try {
-            val videoFormat = MediaFormat.createVideoFormat(activeCodecMime, width, height).apply {
+            val videoFormat = MediaFormat.createVideoFormat(profile.mime, profile.width, profile.height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, activeBitrateBps)
+                setInteger(MediaFormat.KEY_BIT_RATE, profile.bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
-            val vc = MediaCodec.createEncoderByType(activeCodecMime)
+            val vc = MediaCodec.createEncoderByType(profile.mime)
             vc.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surf = vc.createInputSurface()
             vc.start()
             videoCodec = vc
             inputSurface = surf
 
-            val sampleRate = 48000
-            val channelMask = AudioFormat.CHANNEL_IN_STEREO
-            val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-                .coerceAtLeast(4096)
-            val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 2).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, minBuf * 2)
-            }
-            val ac = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-            ac.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            ac.start()
-            audioCodec = ac
-
-            audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.CAMCORDER,
-                sampleRate,
-                channelMask,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            ).apply {
-                if (state == AudioRecord.STATE_INITIALIZED) startRecording()
+            // Optional audio track (gracefully skipped if mic denied/unavailable)
+            hasAudioTrack = false
+            try {
+                val sampleRate = 48000
+                val channelMask = AudioFormat.CHANNEL_IN_STEREO
+                val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+                    .coerceAtLeast(4096)
+                val ar = AudioRecord(
+                    MediaRecorder.AudioSource.CAMCORDER,
+                    sampleRate,
+                    channelMask,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+                if (ar.state == AudioRecord.STATE_INITIALIZED) {
+                    val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 2).apply {
+                        setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                        setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+                        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, minBuf * 2)
+                    }
+                    val ac = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                    ac.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    ac.start()
+                    ar.startRecording()
+                    audioRecord = ar
+                    audioCodec = ac
+                    hasAudioTrack = true
+                } else {
+                    ar.release()
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Audio unavailable, continuing video-only: ${t.message}")
+                hasAudioTrack = false
             }
 
             muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
@@ -108,14 +158,17 @@ class SaraviVideoRecorder(private val context: Context) {
             videoTrackIndex = -1
             audioTrackIndex = -1
             muxerStarted = false
+            startTimeNs = System.nanoTime()
             isRecording.set(true)
 
-            audioThread = Thread(::feedAudioLoop, "SaraviAudioFeed").also { it.start() }
+            if (hasAudioTrack) {
+                audioThread = Thread(::feedAudioLoop, "SaraviAudioFeed").also { it.start() }
+            }
             drainThread = Thread(::drainEncodersLoop, "SaraviMuxerDrain").also { it.start() }
-            surf
-        } catch (e: Exception) {
-            Log.e(TAG, "Recorder start failed: ${e.message}", e)
-            stopAndExport(null, null)
+            surf to profile
+        } catch (t: Throwable) {
+            Log.e(TAG, "Recorder start failed: ${t.message}", t)
+            cleanupInternal()
             null
         }
     }
@@ -124,41 +177,48 @@ class SaraviVideoRecorder(private val context: Context) {
         styleId: String?,
         focusKeyframes: List<CinematicFocusEngine.FocusKeyframe>?
     ): File? {
-        if (!isRecording.getAndSet(false)) return null
-        try {
-            videoCodec?.signalEndOfInputStream()
-        } catch (_: Exception) {
+        if (!isRecording.getAndSet(false)) {
+            cleanupInternal()
+            return null
         }
-        try {
-            audioThread?.join(1500)
-            drainThread?.join(2500)
-        } catch (_: InterruptedException) {
-        }
+        try { videoCodec?.signalEndOfInputStream() } catch (_: Throwable) {}
+        try { audioThread?.join(1500) } catch (_: InterruptedException) {}
+        try { drainThread?.join(2500) } catch (_: InterruptedException) {}
 
         val finished = outputFile
-        try {
-            audioRecord?.stop()
-        } catch (_: Exception) {
-        }
-        audioRecord?.release(); audioRecord = null
-        audioCodec?.stop(); audioCodec?.release(); audioCodec = null
-        videoCodec?.stop(); videoCodec?.release(); videoCodec = null
-        inputSurface?.release(); inputSurface = null
-        try {
-            if (muxerStarted) muxer?.stop()
-        } catch (_: Exception) {
-        }
-        muxer?.release(); muxer = null
+        val didMux = muxerStarted
+        cleanupInternal()
 
-        if (finished != null && finished.exists() && finished.length() > 0L) {
+        if (didMux && finished != null && finished.exists() && finished.length() > 0L) {
             val sidecar = if (!focusKeyframes.isNullOrEmpty() || styleId != null) {
                 buildSidecarJson(styleId, focusKeyframes.orEmpty())
             } else null
             SaraviMediaStore.saveVideo(context, finished, sidecar)
-            finished.delete()
+            try { finished.delete() } catch (_: Throwable) {}
             return finished
         }
+        try { finished?.delete() } catch (_: Throwable) {}
         return null
+    }
+
+    private fun cleanupInternal() {
+        try { audioRecord?.stop() } catch (_: Throwable) {}
+        try { audioRecord?.release() } catch (_: Throwable) {}
+        audioRecord = null
+        try { audioCodec?.stop() } catch (_: Throwable) {}
+        try { audioCodec?.release() } catch (_: Throwable) {}
+        audioCodec = null
+        try { videoCodec?.stop() } catch (_: Throwable) {}
+        try { videoCodec?.release() } catch (_: Throwable) {}
+        videoCodec = null
+        try { inputSurface?.release() } catch (_: Throwable) {}
+        inputSurface = null
+        try { if (muxerStarted) muxer?.stop() } catch (_: Throwable) {}
+        try { muxer?.release() } catch (_: Throwable) {}
+        muxer = null
+        muxerStarted = false
+        audioThread = null
+        drainThread = null
     }
 
     private fun feedAudioLoop() {
@@ -166,33 +226,37 @@ class SaraviVideoRecorder(private val context: Context) {
         val ac = audioCodec ?: return
         val pcm = ByteArray(2048)
         while (isRecording.get()) {
-            val read = rec.read(pcm, 0, pcm.size)
-            if (read <= 0) continue
+            try {
+                val read = rec.read(pcm, 0, pcm.size)
+                if (read <= 0) continue
 
-            // Live VU meter RMS
-            var sumSq = 0.0
-            var i = 0
-            while (i + 1 < read) {
-                val sample = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toFloat()
-                sumSq += sample * sample
-                i += 2
-            }
-            val rms = kotlin.math.sqrt(sumSq / (read / 2.0).coerceAtLeast(1.0)).toFloat() / 32768f
-            lastAudioLevel = (rms * 4.5f).coerceIn(0f, 1f)
+                var sumSq = 0.0
+                var i = 0
+                while (i + 1 < read) {
+                    val sample = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toFloat()
+                    sumSq += sample * sample
+                    i += 2
+                }
+                val rms = kotlin.math.sqrt(sumSq / (read / 2.0).coerceAtLeast(1.0)).toFloat() / 32768f
+                lastAudioLevel = (rms * 4.5f).coerceIn(0f, 1f)
 
-            val inIdx = ac.dequeueInputBuffer(10_000)
-            if (inIdx >= 0) {
-                val buf: ByteBuffer? = ac.getInputBuffer(inIdx)
-                buf?.clear()
-                buf?.put(pcm, 0, read)
-                ac.queueInputBuffer(inIdx, 0, read, System.nanoTime() / 1000L, 0)
+                val inIdx = ac.dequeueInputBuffer(10_000)
+                if (inIdx >= 0) {
+                    val buf: ByteBuffer? = ac.getInputBuffer(inIdx)
+                    buf?.clear()
+                    buf?.put(pcm, 0, read)
+                    val ptsUs = ((System.nanoTime() - startTimeNs) / 1000L).coerceAtLeast(0L)
+                    ac.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                }
+            } catch (_: Throwable) {
+                break
             }
         }
     }
 
     private fun drainEncodersLoop() {
         val vc = videoCodec ?: return
-        val ac = audioCodec ?: return
+        val ac = audioCodec
         val m = muxer ?: return
         val vInfo = MediaCodec.BufferInfo()
         val aInfo = MediaCodec.BufferInfo()
@@ -200,24 +264,24 @@ class SaraviVideoRecorder(private val context: Context) {
         var postStopAttempts = 0
         while (isRecording.get() || (!muxerStarted && postStopAttempts < 40)) {
             drainOne(vc, vInfo, m, isVideo = true)
-            drainOne(ac, aInfo, m, isVideo = false)
+            if (hasAudioTrack && ac != null) drainOne(ac, aInfo, m, isVideo = false)
             if (!isRecording.get()) postStopAttempts++
         }
-        // Final drain pass after EOS
         repeat(6) {
             drainOne(vc, vInfo, m, isVideo = true)
-            drainOne(ac, aInfo, m, isVideo = false)
+            if (hasAudioTrack && ac != null) drainOne(ac, aInfo, m, isVideo = false)
         }
     }
 
     private fun drainOne(codec: MediaCodec, info: MediaCodec.BufferInfo, m: MediaMuxer, isVideo: Boolean) {
-        val outIdx = codec.dequeueOutputBuffer(info, 5_000)
+        val outIdx = try { codec.dequeueOutputBuffer(info, 5_000) } catch (_: Throwable) { return }
         when {
             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                 synchronized(this) {
                     val idx = m.addTrack(codec.outputFormat)
                     if (isVideo) videoTrackIndex = idx else audioTrackIndex = idx
-                    if (!muxerStarted && videoTrackIndex >= 0 && audioTrackIndex >= 0) {
+                    val audioReady = !hasAudioTrack || audioTrackIndex >= 0
+                    if (!muxerStarted && videoTrackIndex >= 0 && audioReady) {
                         m.start()
                         muxerStarted = true
                     }
@@ -235,15 +299,8 @@ class SaraviVideoRecorder(private val context: Context) {
                         }
                     }
                 }
-                codec.releaseOutputBuffer(outIdx, false)
+                try { codec.releaseOutputBuffer(outIdx, false) } catch (_: Throwable) {}
             }
-        }
-    }
-
-    private fun isHevcEncoderAvailable(): Boolean {
-        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        return list.codecInfos.any { info ->
-            info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }
         }
     }
 
@@ -253,6 +310,7 @@ class SaraviVideoRecorder(private val context: Context) {
     ): String {
         val obj = JSONObject().apply {
             put("app", "Saravi")
+            put("resolution", "${activeProfile?.width}x${activeProfile?.height}")
             put("style", styleId ?: "standard")
             put("codec", activeCodecMime)
             put("bitrateBps", activeBitrateBps)

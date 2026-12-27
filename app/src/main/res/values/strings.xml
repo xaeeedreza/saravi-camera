@@ -15,4 +15,6 @@
     <string name="lens_rear">Rear</string>
     <string name="lens_front">Selfie</string>
     <string name="saved_media">Saved to DCIM/Saravi</string>
+    <string name="flip_camera">Switch Camera</string>
+    <string name="no_front_camera">No selfie camera detected</string>
 </resources>

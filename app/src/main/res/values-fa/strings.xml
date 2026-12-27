@@ -15,4 +15,6 @@
     <string name="lens_rear">پشت</string>
     <string name="lens_front">سلفی</string>
     <string name="saved_media">در DCIM/Saravi ذخیره شد</string>
+    <string name="flip_camera">تغییر دوربین</string>
+    <string name="no_front_camera">دوربین سلفی پیدا نشد</string>
 </resources>
