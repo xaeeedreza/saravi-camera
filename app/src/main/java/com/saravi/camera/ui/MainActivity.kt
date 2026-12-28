@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.PointF
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
@@ -434,7 +435,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             height = h,
             onReady = { _, glVer ->
                 useDirectBypass = false
-                activeGlTag = "GLES$glVer"
+                activeGlTag = if (glEngine.isFullShaderActive) "GLES$glVer" else "GLES${glVer}-RAW"
                 runOnUiThread { if (hasCameraPermission()) requestOpenCamera(delayMs = 40L) }
             },
             onFallbackDirectSurface = { reason ->
@@ -597,41 +598,42 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             }
         }
 
-        // Immediate Tap-to-Blur popup actions (selective spot vs outside!)
+        // Immediate Tap-to-Blur popup actions (selective spot / foreground / tilt-shift plane!)
         binding.btnTapSharp.setOnClickListener {
             manualFocusOverride = false
-            focusEngine.focusPlaneMode = FocusPlaneMode.AUTO_SUBJECT
             focusEngine.apertureF = 16.0f
             binding.seekAperture.progress = 100
-            binding.focusOverlay.focusZoneMode = 0
+            binding.tvAperture.text = "f/16.0"
             glEngine.clearAiMask()
-            updateOpticalToggleVisuals()
-            updateModePanels()
-            pushTuning()
+            setFocusPlaneMode(FocusPlaneMode.AUTO_SUBJECT)
         }
         binding.btnTapBlurBg.setOnClickListener {
             manualFocusOverride = false
             glEngine.clearAiMask()
             setFocusPlaneMode(FocusPlaneMode.NEAR_BG_BLUR)
             focusEngine.apertureF = 1.4f
-            binding.seekAperture.progress = 2
+            binding.seekAperture.progress = apertureToProgress(1.4f)
             binding.tvAperture.text = "f/1.4"
-            binding.focusOverlay.focusZoneMode = 1
-            binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
         }
         binding.btnTapBlurFg.setOnClickListener {
             manualFocusOverride = false
             glEngine.clearAiMask()
             setFocusPlaneMode(FocusPlaneMode.FAR_FG_BLUR)
             focusEngine.apertureF = 1.4f
-            binding.seekAperture.progress = 2
+            binding.seekAperture.progress = apertureToProgress(1.4f)
             binding.tvAperture.text = "f/1.4"
-            binding.focusOverlay.focusZoneMode = 2
-            binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
+        }
+        binding.btnTapTilt.setOnClickListener {
+            manualFocusOverride = false
+            glEngine.clearAiMask()
+            setFocusPlaneMode(FocusPlaneMode.TILT_PLANE)
+            focusEngine.apertureF = 1.6f
+            binding.seekAperture.progress = apertureToProgress(1.6f)
+            binding.tvAperture.text = "f/1.6"
         }
         binding.btnTapLock.setOnClickListener {
             aeAfLocked = !aeAfLocked
-            cameraEngine.triggerTapFocus(focusEngine.currentX, focusEngine.currentY, lockAeAf = aeAfLocked)
+            triggerOpticalAfAt(focusEngine.currentX, focusEngine.currentY)
             binding.btnTapLock.setTextColor(ContextCompat.getColor(this, if (aeAfLocked) R.color.saravi_amber else R.color.text_secondary))
             if (aeAfLocked) Toast.makeText(this, getString(R.string.focus_locked), Toast.LENGTH_SHORT).show()
         }
@@ -705,14 +707,8 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 focusEngine.onTapFocus(nx, ny, latestFaces)
                 sampleTapColor(nx, ny)
                 binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
-                binding.focusOverlay.focusZoneMode = when (focusEngine.focusPlaneMode) {
-                    FocusPlaneMode.NEAR_BG_BLUR -> 1
-                    FocusPlaneMode.FAR_FG_BLUR -> 2
-                    else -> 0
-                }
-                val sx = if (mirrorEnabled) 1f - nx else nx
-                val sy = if (flipVerticalEnabled) 1f - ny else ny
-                cameraEngine.triggerTapFocus(sx, sy, lockAeAf = aeAfLocked)
+                binding.focusOverlay.focusZoneMode = focusEngine.focusPlaneMode.ordinal
+                triggerOpticalAfAt(nx, ny)
 
                 // Immediately pop inline Tap-to-Blur controls!
                 binding.tapBlurRow.visibility = View.VISIBLE
@@ -727,6 +723,10 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             focusEngine.dragFocusSpot(nx, ny)
             sampleTapColor(nx, ny)
             binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
+        }
+
+        binding.focusOverlay.onDragEndNormalized = { nx, ny ->
+            triggerOpticalAfAt(nx, ny)
         }
 
         binding.zoomWheel.onZoomChanged = { z -> applyZoom(z) }
@@ -754,6 +754,23 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 focusEngine.apertureF = 1.2f + (progress / 100f) * (16.0f - 1.2f)
                 binding.tvAperture.text = String.format("f/%.1f", focusEngine.apertureF)
+                if (fromUser && focusEngine.apertureF < 8.0f &&
+                    focusEngine.focusPlaneMode == FocusPlaneMode.AUTO_SUBJECT &&
+                    currentMode != CaptureMode.PORTRAIT && currentMode != CaptureMode.CINEMATIC
+                ) {
+                    focusEngine.focusPlaneMode = FocusPlaneMode.NEAR_BG_BLUR
+                    durabilityGuard.focusModeName = FocusPlaneMode.NEAR_BG_BLUR.name
+                    binding.focusOverlay.focusZoneMode = 1
+                    if (binding.focusOverlay.tapReticle == null) {
+                        binding.focusOverlay.tapReticle = PointF(focusEngine.currentX, focusEngine.currentY)
+                    }
+                    binding.focusOverlay.focusLockedBadge = "SHARP SPOT"
+                    binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
+                    sampleTapColor(focusEngine.currentX, focusEngine.currentY)
+                    updateOpticalToggleVisuals()
+                    updateModePanels()
+                    pushTuning()
+                }
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
@@ -852,29 +869,70 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private fun setFocusPlaneMode(mode: FocusPlaneMode) {
         focusEngine.focusPlaneMode = mode
         durabilityGuard.focusModeName = mode.name
-        if (mode == FocusPlaneMode.NEAR_BG_BLUR) {
-            focusEngine.targetFocusDistance = 0.22f
-            binding.seekFocusDist.progress = 22
-            if (focusEngine.apertureF > 6.0f) focusEngine.apertureF = 2.0f
-        } else if (mode == FocusPlaneMode.FAR_FG_BLUR) {
-            focusEngine.targetFocusDistance = 0.85f
-            binding.seekFocusDist.progress = 85
-            if (focusEngine.apertureF > 6.0f) focusEngine.apertureF = 2.0f
+        binding.focusOverlay.focusZoneMode = mode.ordinal
+        if (mode != FocusPlaneMode.AUTO_SUBJECT) {
+            if (binding.focusOverlay.tapReticle == null) {
+                binding.focusOverlay.tapReticle = PointF(focusEngine.currentX, focusEngine.currentY)
+            }
+            binding.focusOverlay.focusLockedBadge = when (mode) {
+                FocusPlaneMode.NEAR_BG_BLUR -> "SHARP SPOT"
+                FocusPlaneMode.FAR_FG_BLUR -> "BLUR SPOT"
+                FocusPlaneMode.TILT_PLANE -> "FOCAL PLANE"
+                else -> null
+            }
+            if (focusEngine.apertureF > 4.0f) {
+                focusEngine.apertureF = 1.8f
+                binding.seekAperture.progress = apertureToProgress(1.8f)
+                binding.tvAperture.text = "f/1.8"
+            }
+            binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
+            sampleTapColor(focusEngine.currentX, focusEngine.currentY)
+        } else {
+            binding.focusOverlay.focusZoneMode = 0
         }
         updateOpticalToggleVisuals()
         updateModePanels()
         pushTuning()
     }
 
+    private fun apertureToProgress(f: Float): Int =
+        (((f - 1.2f) / (16.0f - 1.2f)) * 100f).roundToInt().coerceIn(0, 100)
+
+    private fun triggerOpticalAfAt(nx: Float, ny: Float) {
+        val (ax, ay) = computeAspectCrop(cameraEngine.activeSensor, viewWidth, viewHeight)
+        val sy = if (flipVerticalEnabled) 1f - ny else ny
+        cameraEngine.triggerTapFocus(
+            normX = nx,
+            normY = sy,
+            lockAeAf = aeAfLocked,
+            aspectScaleX = ax,
+            aspectScaleY = ay,
+            isFrontMirrored = (isFrontFacing xor mirrorEnabled)
+        )
+    }
+
     private fun sampleTapColor(nx: Float, ny: Float) {
         try {
-            val bmp = binding.viewfinderTexture.getBitmap(64, 64) ?: return
-            val px = (nx * (bmp.width - 1)).roundToInt().coerceIn(0, bmp.width - 1)
-            val py = (ny * (bmp.height - 1)).roundToInt().coerceIn(0, bmp.height - 1)
-            val col = bmp.getPixel(px, py)
-            tapColorR = Color.red(col) / 255f
-            tapColorG = Color.green(col) / 255f
-            tapColorB = Color.blue(col) / 255f
+            val bmp = binding.viewfinderTexture.getBitmap(96, 96) ?: return
+            val cx = (nx * (bmp.width - 1)).roundToInt().coerceIn(0, bmp.width - 1)
+            val cy = (ny * (bmp.height - 1)).roundToInt().coerceIn(0, bmp.height - 1)
+            var sumR = 0f; var sumG = 0f; var sumB = 0f; var cnt = 0
+            for (dy in -2..2) {
+                for (dx in -2..2) {
+                    val px = (cx + dx).coerceIn(0, bmp.width - 1)
+                    val py = (cy + dy).coerceIn(0, bmp.height - 1)
+                    val col = bmp.getPixel(px, py)
+                    sumR += Color.red(col)
+                    sumG += Color.green(col)
+                    sumB += Color.blue(col)
+                    cnt++
+                }
+            }
+            if (cnt > 0) {
+                tapColorR = (sumR / (cnt * 255f)).coerceIn(0f, 1f)
+                tapColorG = (sumG / (cnt * 255f)).coerceIn(0f, 1f)
+                tapColorB = (sumB / (cnt * 255f)).coerceIn(0f, 1f)
+            }
             bmp.recycle()
         } catch (_: Throwable) {
         }
@@ -1358,10 +1416,11 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private fun showHardwareInspectorDialog() {
         val quirks = SaraviQuirks.activeProfile
         val sb = StringBuilder()
-        sb.appendLine("Saravi v3.3.0 • ${quirks.profileName}")
+        sb.appendLine("Saravi v3.4.0 • ${quirks.profileName}")
         sb.appendLine("Optics: Canon EOS R5 II + EF-S 18-55mm IS STM")
         sb.appendLine("Auto-Evolution: ${autoEvolution.statusSummary()}")
         sb.appendLine("AI Seg: ${if (segmenter.isAvailable) "ML Kit Selfie ACTIVE" else "fallback"} | Pipeline: $activeGlTag / $activeStreamMode")
+        sb.appendLine("FullShader: ${glEngine.isFullShaderActive} | BlurFBO: ${glEngine.isBlurFboActive} | AF State: ${cameraEngine.lastAfStateName}")
         sb.appendLine("GL Diag: ${glEngine.lastInitDiagnostic}")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
         sb.appendLine("Safe HW ISP Zoom Cap: ${quirks.maxSafeHardwareZoom}x (GPU up to ${quirks.defaultMaxVirtualZoom}x)")
@@ -1404,10 +1463,25 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
 
     override fun onFocusStateChanged(locked: Boolean, success: Boolean) {
         runOnUiThread {
-            binding.focusOverlay.focusLockedBadge = when {
-                locked && success -> "AF LOCK"
-                locked -> "AF TRY"
-                else -> null
+            val zMode = binding.focusOverlay.focusZoneMode
+            binding.focusOverlay.focusLockedBadge = if (zMode != 0) {
+                val base = when (zMode) {
+                    1 -> "SHARP SPOT"
+                    2 -> "BLUR SPOT"
+                    3 -> "FOCAL PLANE"
+                    else -> "AF"
+                }
+                when {
+                    locked && success -> "$base • AF LOCK"
+                    locked -> "$base • TRY"
+                    else -> base
+                }
+            } else {
+                when {
+                    locked && success -> "AF LOCK"
+                    locked -> "AF TRY"
+                    else -> null
+                }
             }
         }
     }

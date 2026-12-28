@@ -42,15 +42,16 @@ class FocusOverlayView @JvmOverloads constructor(
     var focusLockedBadge: String? = null
         set(value) { field = value; postInvalidate() }
 
-    /** 0 = normal, 1 = keep spot sharp / blur outside, 2 = blur spot / keep outside sharp */
+    /** 0 = AF (off), 1 = SHARP SPOT (BG blur), 2 = BLUR SPOT (FG blur), 3 = TILT PLANE (linear band) */
     var focusZoneMode: Int = 0
         set(value) { field = value; postInvalidate() }
 
     var focusZoneRadiusNorm: Float = 0.22f
-        set(value) { field = value.coerceIn(0.10f, 0.45f); postInvalidate() }
+        set(value) { field = value.coerceIn(0.10f, 0.52f); postInvalidate() }
 
     var onTapNormalized: ((Float, Float) -> Unit)? = null
     var onDragNormalized: ((Float, Float) -> Unit)? = null
+    var onDragEndNormalized: ((Float, Float) -> Unit)? = null
     private var isDragging = false
 
     private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -155,16 +156,33 @@ class FocusOverlayView @JvmOverloads constructor(
             canvas.drawLine(rx + half, ry + half, rx + half, ry + half - arm, p)
             canvas.drawCircle(rx, ry, 5f, p)
 
-            if (focusZoneMode != 0) {
-                zonePaint.color = if (focusZoneMode == 2) Color.parseColor("#AA1BC4B9") else Color.parseColor("#AAFFD60A")
-                val zrx = focusZoneRadiusNorm * w
-                val zry = (focusZoneRadiusNorm * 1.18f) * h
-                canvas.drawOval(RectF(rx - zrx, ry - zry, rx + zrx, ry + zry), zonePaint)
+            when (focusZoneMode) {
+                1, 2 -> {
+                    zonePaint.color = if (focusZoneMode == 2) Color.parseColor("#AA1BC4B9") else Color.parseColor("#AAFFD60A")
+                    val zrx = focusZoneRadiusNorm * w
+                    val zry = (focusZoneRadiusNorm * 1.18f) * h
+                    canvas.drawOval(RectF(rx - zrx, ry - zry, rx + zrx, ry + zry), zonePaint)
+                }
+                3 -> {
+                    val bandHalfH = (focusZoneRadiusNorm * 0.72f * h).coerceAtLeast(36f)
+                    val topY = (ry - bandHalfH).coerceIn(0f, h)
+                    val botY = (ry + bandHalfH).coerceIn(0f, h)
+                    zonePaint.color = Color.parseColor("#CCFFD60A")
+                    canvas.drawLine(0f, topY, w, topY, zonePaint)
+                    canvas.drawLine(0f, botY, w, botY, zonePaint)
+                    val centerRail = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.parseColor("#55FFD60A")
+                        style = Paint.Style.STROKE
+                        strokeWidth = 1.6f
+                    }
+                    canvas.drawLine(0f, ry, w, ry, centerRail)
+                }
             }
 
             focusLockedBadge?.let { label ->
                 textPaint.color = p.color
-                canvas.drawText(label, rx, ry - half - 14f, textPaint)
+                val labelY = if (focusZoneMode == 3) (ry - (focusZoneRadiusNorm * 0.72f * h).coerceAtLeast(36f) - 14f).coerceAtLeast(48f) else (ry - half - 14f)
+                canvas.drawText(label, if (focusZoneMode == 3) w * 0.5f else rx, labelY, textPaint)
             }
         }
     }
@@ -183,7 +201,7 @@ class FocusOverlayView @JvmOverloads constructor(
                 if (focusZoneMode != 0) {
                     isDragging = true
                     tapReticle = PointF(nx, ny)
-                    focusLockedBadge = if (focusZoneMode == 2) "BLUR SPOT" else "SHARP SPOT"
+                    focusLockedBadge = badgeForMode(focusZoneMode)
                     onDragNormalized?.invoke(nx, ny)
                     return true
                 }
@@ -193,16 +211,25 @@ class FocusOverlayView @JvmOverloads constructor(
                 tapReticle = PointF(nx, ny)
                 if (isDragging && focusZoneMode != 0) {
                     isDragging = false
+                    focusLockedBadge = badgeForMode(focusZoneMode)
                     onDragNormalized?.invoke(nx, ny)
+                    onDragEndNormalized?.invoke(nx, ny)
                 } else {
-                    focusLockedBadge = if (focusZoneMode == 2) "BLUR SPOT" else if (focusZoneMode == 1) "SHARP SPOT" else "AF..."
+                    focusLockedBadge = if (focusZoneMode != 0) badgeForMode(focusZoneMode) else "AF..."
                     onTapNormalized?.invoke(nx, ny)
-                    // Keep dashed spotlight visible permanently while BLUR BG / BLUR FG is active!
+                    // Keep dashed spotlight/plane visible permanently while BG / FG / TILT is active!
                     if (focusZoneMode == 0) postDelayed(clearReticleRunnable, 4200L)
                 }
                 return true
             }
         }
         return true
+    }
+
+    private fun badgeForMode(mode: Int): String = when (mode) {
+        1 -> "SHARP SPOT"
+        2 -> "BLUR SPOT"
+        3 -> "FOCAL PLANE"
+        else -> "AF..."
     }
 }

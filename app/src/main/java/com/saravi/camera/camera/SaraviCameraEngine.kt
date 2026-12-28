@@ -79,6 +79,17 @@ class SaraviCameraEngine(context: Context) {
     private var yuvInActiveSession = false
     private var lastRawResult: TotalCaptureResult? = null
     private var afUnlockRunnable: Runnable? = null
+    private var afConvergeTimeoutRunnable: Runnable? = null
+
+    @Volatile
+    var lastAfStateName: String = "IDLE"
+        private set
+
+    @Volatile
+    private var afTriggerPending: Boolean = false
+
+    @Volatile
+    private var lastCropRegion: Rect? = null
 
     @Volatile
     var activeSensor: CameraSensorProfile? = null
@@ -512,14 +523,22 @@ class SaraviCameraEngine(context: Context) {
     }
 
     /**
-     * Samsung / MediaTek LIMITED-HAL Verified Tap-to-Focus Sequence:
-     *  1. stopRepeating()
-     *  2. CONTROL_MODE_AUTO + CONTROL_AF_MODE_AUTO + paired AF & AE regions + CONTROL_AF_TRIGGER_START
-     *  3. Single-shot session.capture() (NEVER setRepeatingRequest with TRIGGER_START!)
-     *  4. On completion: revert CONTROL_AF_TRIGGER_IDLE and resume repeating locked
-     *  5. Auto-unlock back to continuous AF after 3.8s unless user locked AE/AF explicitly
+     * Samsung / MediaTek LIMITED-HAL Verified Camera2 Tap-to-Focus State Machine (v3.4.0):
+     *  1. Accurate crop-region + aspect-ratio + mirror coordinate projection onto active sensor array
+     *  2. CONTROL_AF_TRIGGER_CANCEL (required so Samsung HAL never ignores re-triggers!)
+     *  3. CONTROL_MODE_AUTO + CONTROL_AF_MODE_AUTO + paired AF/AE regions + IDLE repeating stream
+     *  4. Single-shot CONTROL_AF_TRIGGER_START (AE precapture only when flash is OFF to avoid strobe)
+     *  5. Wait for VCM actuator convergence (FOCUSED_LOCKED / NOT_FOCUSED_LOCKED) in repeatingCallback
+     *  6. 1.8s convergence fallback + 4.5s auto-unlock back to continuous AF (unless AE/AF locked)
      */
-    fun triggerTapFocus(normX: Float, normY: Float, lockAeAf: Boolean = false) {
+    fun triggerTapFocus(
+        normX: Float,
+        normY: Float,
+        lockAeAf: Boolean = false,
+        aspectScaleX: Float = 1f,
+        aspectScaleY: Float = 1f,
+        isFrontMirrored: Boolean = false
+    ) {
         bgHandler.post {
             val sensor = activeSensor ?: return@post
             val chars = activeCharacteristics ?: return@post
@@ -528,9 +547,24 @@ class SaraviCameraEngine(context: Context) {
             val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
 
             afUnlockRunnable?.let { bgHandler.removeCallbacks(it) }
+            afConvergeTimeoutRunnable?.let { bgHandler.removeCallbacks(it) }
+            afTriggerPending = false
 
-            val mapped = mapViewToSensor(normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f), sensor.sensorOrientation, activeRect)
-            val halfBox = (minOf(activeRect.width(), activeRect.height()) * 0.12f).toInt().coerceAtLeast(60)
+            val cropRect = lastCropRegion?.takeIf {
+                it.width() > 0 && it.height() > 0 && activeRect.contains(it)
+            } ?: activeRect
+
+            val mapped = mapViewToSensor(
+                vx = normX.coerceIn(0f, 1f),
+                vy = normY.coerceIn(0f, 1f),
+                orientation = sensor.sensorOrientation,
+                cropRect = cropRect,
+                activeRect = activeRect,
+                aspectScaleX = aspectScaleX,
+                aspectScaleY = aspectScaleY,
+                isMirrored = isFrontMirrored
+            )
+            val halfBox = (minOf(cropRect.width(), cropRect.height()) * 0.11f).toInt().coerceAtLeast(60)
             val left = (mapped.first - halfBox).coerceIn(activeRect.left, activeRect.right - 24)
             val top = (mapped.second - halfBox).coerceIn(activeRect.top, activeRect.bottom - 24)
             val right = (mapped.first + halfBox).coerceIn(left + 24, activeRect.right)
@@ -544,30 +578,47 @@ class SaraviCameraEngine(context: Context) {
             )
 
             try {
-                try { session.stopRepeating() } catch (_: Throwable) {}
+                // Step A: Cancel any prior AF state so Samsung/MediaTek HAL accepts the new trigger
+                try {
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                    session.capture(builder.build(), null, bgHandler)
+                } catch (_: Throwable) {}
+
+                // Step B & C: Apply paired AF/AE regions + AUTO AF in repeating stream with IDLE trigger
                 SaraviRequestTuner.apply(builder, sensor, chars, currentTuning, isStillCapture = false)
                 builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
+
+                // Step D: Fire single-shot AF_TRIGGER_START and wait for convergence in repeatingCallback
+                afTriggerPending = true
+                lastAfStateName = "ACTIVE_SCAN"
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                if (currentTuning.flashMode == FlashMode.OFF) {
+                    builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+                }
+                session.capture(builder.build(), null, bgHandler)
+                // Immediately restore IDLE on shared builder so future repeating updates never re-trigger
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
 
-                session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
-                        val afState = res.get(CaptureResult.CONTROL_AF_STATE)
-                        val lockedOk = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
-                            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
-                            afState == null
-                        listener?.onFocusStateChanged(locked = true, success = lockedOk)
-                        resumeIdleRepeatingLocked(s, builder)
+                // Step F1: 1.8s convergence timeout for HALs that stay stuck in ACTIVE_SCAN
+                val timeout = Runnable {
+                    if (afTriggerPending) {
+                        afTriggerPending = false
+                        lastAfStateName = "LOCK_TIMEOUT"
+                        listener?.onFocusStateChanged(locked = true, success = true)
                     }
+                }
+                afConvergeTimeoutRunnable = timeout
+                bgHandler.postDelayed(timeout, 1800L)
 
-                    override fun onCaptureFailed(s: CameraCaptureSession, req: CaptureRequest, failure: CaptureFailure) {
-                        listener?.onFocusStateChanged(locked = false, success = false)
-                        resumeIdleRepeatingLocked(s, builder)
-                    }
-                }, bgHandler)
-
+                // Step F2: 4.5s auto-unlock back to continuous AF unless user explicitly locked AE/AF
                 if (!lockAeAf) {
                     val unlock = Runnable {
+                        afTriggerPending = false
                         currentTuning = currentTuning.copy(afLockActive = false, lockAeAwb = false)
                         val s = captureSession ?: return@Runnable
                         val b = previewRequestBuilder ?: return@Runnable
@@ -576,27 +627,20 @@ class SaraviCameraEngine(context: Context) {
                         try {
                             SaraviRequestTuner.apply(b, sn, ch, currentTuning, isStillCapture = false)
                             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                            b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
                             s.setRepeatingRequest(b.build(), repeatingCallback, bgHandler)
                             listener?.onFocusStateChanged(locked = false, success = true)
                         } catch (_: Throwable) {
                         }
                     }
                     afUnlockRunnable = unlock
-                    bgHandler.postDelayed(unlock, 3800L)
+                    bgHandler.postDelayed(unlock, 4500L)
                 }
             } catch (t: Throwable) {
+                afTriggerPending = false
                 Log.w(TAG, "triggerTapFocus fallback: ${t.message}")
                 listener?.onFocusStateChanged(locked = false, success = false)
             }
-        }
-    }
-
-    private fun resumeIdleRepeatingLocked(session: CameraCaptureSession, builder: CaptureRequest.Builder) {
-        try {
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-            session.setRepeatingRequest(builder.build(), repeatingCallback, bgHandler)
-        } catch (t: Throwable) {
-            Log.w(TAG, "resumeIdleRepeatingLocked failed: ${t.message}")
         }
     }
 
@@ -688,6 +732,24 @@ class SaraviCameraEngine(context: Context) {
                 val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                 listener?.onExposureTelemetry(iso, exp)
 
+                result.get(CaptureResult.SCALER_CROP_REGION)?.let { lastCropRegion = it }
+
+                val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                lastAfStateName = afStateLabel(afState)
+                if (afTriggerPending && (
+                        afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                            afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                        )
+                ) {
+                    afTriggerPending = false
+                    afConvergeTimeoutRunnable?.let { bgHandler.removeCallbacks(it) }
+                    afConvergeTimeoutRunnable = null
+                    listener?.onFocusStateChanged(
+                        locked = true,
+                        success = (afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED)
+                    )
+                }
+
                 val faces = result.get(CaptureResult.STATISTICS_FACES) ?: return
                 val sensor = activeSensor ?: return
                 val rect = activeCharacteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
@@ -719,6 +781,11 @@ class SaraviCameraEngine(context: Context) {
     private fun closeInternal() {
         afUnlockRunnable?.let { bgHandler.removeCallbacks(it) }
         afUnlockRunnable = null
+        afConvergeTimeoutRunnable?.let { bgHandler.removeCallbacks(it) }
+        afConvergeTimeoutRunnable = null
+        afTriggerPending = false
+        lastCropRegion = null
+        lastAfStateName = "IDLE"
         try { captureSession?.stopRepeating() } catch (_: Throwable) {}
         try { captureSession?.close() } catch (_: Throwable) {}
         captureSession = null
@@ -746,14 +813,39 @@ class SaraviCameraEngine(context: Context) {
         sessionExecutor.shutdown()
     }
 
-    private fun mapViewToSensor(vx: Float, vy: Float, orientation: Int, rect: Rect): Pair<Int, Int> {
+    private fun mapViewToSensor(
+        vx: Float,
+        vy: Float,
+        orientation: Int,
+        cropRect: Rect,
+        activeRect: Rect,
+        aspectScaleX: Float,
+        aspectScaleY: Float,
+        isMirrored: Boolean
+    ): Pair<Int, Int> {
+        val mx = if (isMirrored) 1f - vx else vx
+        val cx = ((mx - 0.5f) * aspectScaleX.coerceIn(0.2f, 1.0f) + 0.5f).coerceIn(0f, 1f)
+        val cy = ((vy - 0.5f) * aspectScaleY.coerceIn(0.2f, 1.0f) + 0.5f).coerceIn(0f, 1f)
         val (sx, sy) = when (orientation) {
-            90 -> vy to (1f - vx)
-            270 -> (1f - vy) to vx
-            180 -> (1f - vx) to (1f - vy)
-            else -> vx to vy
+            90 -> cy to (1f - cx)
+            270 -> (1f - cy) to cx
+            180 -> (1f - cx) to (1f - cy)
+            else -> cx to cy
         }
-        return (rect.left + sx * rect.width()).toInt() to (rect.top + sy * rect.height()).toInt()
+        val px = (cropRect.left + sx * cropRect.width()).toInt().coerceIn(activeRect.left, activeRect.right)
+        val py = (cropRect.top + sy * cropRect.height()).toInt().coerceIn(activeRect.top, activeRect.bottom)
+        return px to py
+    }
+
+    private fun afStateLabel(state: Int?): String = when (state) {
+        CaptureResult.CONTROL_AF_STATE_INACTIVE -> "INACTIVE"
+        CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN -> "PASSIVE_SCAN"
+        CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> "PASSIVE_FOCUSED"
+        CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN -> "ACTIVE_SCAN"
+        CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> "FOCUSED_LOCKED"
+        CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> "NOT_FOCUSED_LOCKED"
+        CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> "PASSIVE_UNFOCUSED"
+        else -> "UNKNOWN"
     }
 
     private fun mapSensorToView(px: Int, py: Int, orientation: Int, rect: Rect, mirrorX: Boolean): Pair<Float, Float> {

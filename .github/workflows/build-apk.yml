@@ -37,6 +37,47 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Validate GLSL ES 2.0 & ES 3.0 Shaders (Khronos glslangValidator)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
+          python3 - <<'PY'
+          import re, subprocess, tempfile, pathlib, sys
+          src = pathlib.Path("app/src/main/java/com/saravi/camera/graphics/SaraviShaders.kt").read_text(encoding="utf-8")
+          shaders = {}
+          for m in re.finditer(r'(?:const\s+)?val\s+(\w+)\s*=\s*"""(.*?)"""(\.trimIndent\(\))?', src, re.S):
+              name, body, trim = m.group(1), m.group(2), bool(m.group(3))
+              lines = body.splitlines()
+              if trim:
+                  if lines and lines[0].strip() == "": lines = lines[1:]
+                  if lines and lines[-1].strip() == "": lines = lines[:-1]
+                  non_empty = [l for l in lines if l.strip()]
+                  ind = min((len(l) - len(l.lstrip(" ")) for l in non_empty), default=0)
+                  lines = [l[ind:] if len(l) >= ind else "" for l in lines]
+              shaders[name] = "\n".join(lines) + "\n"
+          pairs = [
+              ("MAIN_ES3", "VERTEX_SHADER_ES3", "FRAGMENT_SHADER_ES3"),
+              ("MAIN_ES2", "VERTEX_SHADER_ES2", "FRAGMENT_SHADER_ES2"),
+              ("BLUR_COPY_ES3", "BLUR_COPY_VERTEX_ES3", "BLUR_COPY_FRAGMENT_ES3"),
+              ("BLUR_COPY_ES2", "BLUR_COPY_VERTEX_ES2", "BLUR_COPY_FRAGMENT_ES2"),
+              ("SEP_BLUR_ES3", "SEP_BLUR_VERTEX_ES3", "SEP_BLUR_FRAGMENT_ES3"),
+              ("SEP_BLUR_ES2", "SEP_BLUR_VERTEX_ES2", "SEP_BLUR_FRAGMENT_ES2"),
+              ("PASSTHROUGH_ES2", "PASSTHROUGH_VERTEX_ES2", "PASSTHROUGH_FRAGMENT_ES2"),
+          ]
+          with tempfile.TemporaryDirectory() as td:
+              for label, vs_name, fs_name in pairs:
+                  vp = pathlib.Path(td) / f"{label}.vert"
+                  fp = pathlib.Path(td) / f"{label}.frag"
+                  vp.write_text(shaders[vs_name], encoding="utf-8")
+                  fp.write_text(shaders[fs_name], encoding="utf-8")
+                  r = subprocess.run(["glslangValidator", "-l", str(vp), str(fp)], capture_output=True, text=True)
+                  print(f"=== {label}: exit={r.returncode} ===")
+                  if r.stdout.strip(): print(r.stdout.strip())
+                  if r.stderr.strip(): print(r.stderr.strip())
+                  if r.returncode != 0:
+                      sys.exit(1)
+          print("ALL 7 GLSL ES2/ES3 SHADER PAIRS COMPILED AND LINKED CLEANLY!")
+          PY
+
       - name: Assemble Debug & Unsigned Release APKs
         run: gradle assembleDebug assembleRelease --stacktrace
 

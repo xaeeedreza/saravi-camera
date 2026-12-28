@@ -68,6 +68,18 @@ class SaraviGlEngine {
         private set
 
     @Volatile
+    var isFullShaderActive: Boolean = false
+        private set
+
+    @Volatile
+    var isBlurFboActive: Boolean = false
+        private set
+
+    @Volatile
+    var shaderDiagnostic: String = "UNINIT"
+        private set
+
+    @Volatile
     var lastInitDiagnostic: String = "UNINIT"
         private set
 
@@ -148,41 +160,26 @@ class SaraviGlEngine {
             put(TEX_COORDS); position(0)
         }
 
-    // Uniform / attribute handles
+    // Uniform / attribute handles (packed vec4 FS uniforms: 7 vec4 + 3 samplers = 10 <= ES2 min 16!)
     private var aPositionLoc = -1
     private var aTexCoordLoc = -1
     private var uStMatrixLoc = -1
     private var uAspectScaleLoc = -1
     private var uShaderZoomLoc = -1
-    private var uDenoiseStrengthLoc = -1
-    private var uLowLightGainLoc = -1
-    private var uOpticalTimeLoc = -1
     private var uStabOffsetLoc = -1
     private var uActionCropLoc = -1
     private var uMirrorXLoc = -1
     private var uFlipYLoc = -1
     private var uCameraTexLoc = -1
     private var uMaskTexLoc = -1
-    private var uHasAiMaskLoc = -1
     private var uBlurTexLoc = -1
-    private var uHasBlurTexLoc = -1
-    private var uTexelSizeLoc = -1
-    private var uStyleToneLoc = -1
-    private var uStyleColorLoc = -1
-    private var uStyleWarmthLoc = -1
-    private var uIsLogFlatLoc = -1
-    private var uIsMonoLoc = -1
-    private var uBokehStrengthLoc = -1
-    private var uFocusPlaneModeLoc = -1
-    private var uFocusDistanceLoc = -1
-    private var uFocusPointLoc = -1
-    private var uFocusRadiiLoc = -1
-    private var uTapColorLoc = -1
-    private var uClaheBoostLoc = -1
-    private var uSharpBoostLoc = -1
-    private var uPortraitLightLoc = -1
-    private var uFocusPeakingLoc = -1
-    private var uZebraEnabledLoc = -1
+    private var uTexelBlurLoc = -1
+    private var uOpticalParamsLoc = -1
+    private var uStyleParamsLoc = -1
+    private var uFocusConfigLoc = -1
+    private var uFocusGeomLoc = -1
+    private var uTapColorDataLoc = -1
+    private var uEnhanceFlagsLoc = -1
 
     fun updateAiMask(bytes: ByteArray, width: Int, height: Int) {
         if (width <= 0 || height <= 0 || bytes.size < width * height) return
@@ -242,8 +239,8 @@ class SaraviGlEngine {
                         if (tryInitWindowGl(winSurf, useEs3 = (ver == 3), includeRecordable = wantRec, tag = tag)) {
                             chosenVer = ver
                             success = true
-                            lastInitDiagnostic = "OK:$tag"
-                            Log.i(TAG, "EGL window init succeeded via $tag")
+                            lastInitDiagnostic = "$shaderDiagnostic | FBO:${if (blurFboReady) "${blurFboW}x${blurFboH}" else "OFF"}"
+                            Log.i(TAG, "EGL window init succeeded: $lastInitDiagnostic")
                             break
                         }
                         errors.add(lastInitDiagnostic)
@@ -335,18 +332,30 @@ class SaraviGlEngine {
 
             val vsSrc = if (useEs3) SaraviShaders.VERTEX_SHADER_ES3 else SaraviShaders.VERTEX_SHADER_ES2
             val fsSrc = if (useEs3) SaraviShaders.FRAGMENT_SHADER_ES3 else SaraviShaders.FRAGMENT_SHADER_ES2
-            if (!initProgram(vsSrc, fsSrc)) {
+            if (initProgram(vsSrc, fsSrc)) {
+                isFullShaderActive = true
+                shaderDiagnostic = "FULL:$tag"
+            } else {
+                val fullErr = lastInitDiagnostic
                 if (!useEs3 && initProgram(SaraviShaders.PASSTHROUGH_VERTEX_ES2, SaraviShaders.PASSTHROUGH_FRAGMENT_ES2)) {
-                    Log.w(TAG, "Using minimal ES2 passthrough shader after full shader compile failed ($lastInitDiagnostic)")
+                    isFullShaderActive = false
+                    shaderDiagnostic = "PASSTHROUGH:$tag($fullErr)"
+                    Log.w(TAG, "Using minimal ES2 passthrough shader after full shader compile/link failed ($fullErr)")
                 } else {
-                    lastInitDiagnostic = "$tag:shader($lastInitDiagnostic)"
+                    isFullShaderActive = false
+                    shaderDiagnostic = "$tag:shader($fullErr)"
+                    lastInitDiagnostic = shaderDiagnostic
                     return false
                 }
             }
 
-            // Create OES + GL_RGBA AI Mask textures + 2-Pass Blur FBOs WHILE window EGL context IS CURRENT!
+            // Create OES + GL_RGBA AI Mask textures + 3-Tier Blur FBOs WHILE window EGL context IS CURRENT!
             initTextures()
-            initBlurFbos(useEs3, previewWidth, previewHeight)
+            if (isFullShaderActive) {
+                initBlurFbos(useEs3, previewWidth, previewHeight)
+            } else {
+                isBlurFboActive = false
+            }
             true
         } catch (t: Throwable) {
             lastInitDiagnostic = "$tag:ex(${t.message})"
@@ -458,35 +467,20 @@ class SaraviGlEngine {
         uStMatrixLoc = GLES20.glGetUniformLocation(program, "uStMatrix")
         uAspectScaleLoc = GLES20.glGetUniformLocation(program, "uAspectScale")
         uShaderZoomLoc = GLES20.glGetUniformLocation(program, "uShaderZoom")
-        uDenoiseStrengthLoc = GLES20.glGetUniformLocation(program, "uDenoiseStrength")
-        uLowLightGainLoc = GLES20.glGetUniformLocation(program, "uLowLightGain")
-        uOpticalTimeLoc = GLES20.glGetUniformLocation(program, "uOpticalTime")
         uStabOffsetLoc = GLES20.glGetUniformLocation(program, "uStabOffset")
         uActionCropLoc = GLES20.glGetUniformLocation(program, "uActionCrop")
         uMirrorXLoc = GLES20.glGetUniformLocation(program, "uMirrorX")
         uFlipYLoc = GLES20.glGetUniformLocation(program, "uFlipY")
         uCameraTexLoc = GLES20.glGetUniformLocation(program, "uCameraTex")
         uMaskTexLoc = GLES20.glGetUniformLocation(program, "uMaskTex")
-        uHasAiMaskLoc = GLES20.glGetUniformLocation(program, "uHasAiMask")
         uBlurTexLoc = GLES20.glGetUniformLocation(program, "uBlurTex")
-        uHasBlurTexLoc = GLES20.glGetUniformLocation(program, "uHasBlurTex")
-        uTexelSizeLoc = GLES20.glGetUniformLocation(program, "uTexelSize")
-        uStyleToneLoc = GLES20.glGetUniformLocation(program, "uStyleTone")
-        uStyleColorLoc = GLES20.glGetUniformLocation(program, "uStyleColor")
-        uStyleWarmthLoc = GLES20.glGetUniformLocation(program, "uStyleWarmth")
-        uIsLogFlatLoc = GLES20.glGetUniformLocation(program, "uIsLogFlat")
-        uIsMonoLoc = GLES20.glGetUniformLocation(program, "uIsMono")
-        uBokehStrengthLoc = GLES20.glGetUniformLocation(program, "uBokehStrength")
-        uFocusPlaneModeLoc = GLES20.glGetUniformLocation(program, "uFocusPlaneMode")
-        uFocusDistanceLoc = GLES20.glGetUniformLocation(program, "uFocusDistance")
-        uFocusPointLoc = GLES20.glGetUniformLocation(program, "uFocusPoint")
-        uFocusRadiiLoc = GLES20.glGetUniformLocation(program, "uFocusRadii")
-        uTapColorLoc = GLES20.glGetUniformLocation(program, "uTapColor")
-        uClaheBoostLoc = GLES20.glGetUniformLocation(program, "uClaheBoost")
-        uSharpBoostLoc = GLES20.glGetUniformLocation(program, "uSharpBoost")
-        uPortraitLightLoc = GLES20.glGetUniformLocation(program, "uPortraitLight")
-        uFocusPeakingLoc = GLES20.glGetUniformLocation(program, "uFocusPeaking")
-        uZebraEnabledLoc = GLES20.glGetUniformLocation(program, "uZebraEnabled")
+        uTexelBlurLoc = GLES20.glGetUniformLocation(program, "uTexelBlur")
+        uOpticalParamsLoc = GLES20.glGetUniformLocation(program, "uOpticalParams")
+        uStyleParamsLoc = GLES20.glGetUniformLocation(program, "uStyleParams")
+        uFocusConfigLoc = GLES20.glGetUniformLocation(program, "uFocusConfig")
+        uFocusGeomLoc = GLES20.glGetUniformLocation(program, "uFocusGeom")
+        uTapColorDataLoc = GLES20.glGetUniformLocation(program, "uTapColorData")
+        uEnhanceFlagsLoc = GLES20.glGetUniformLocation(program, "uEnhanceFlags")
         return true
     }
 
@@ -545,7 +539,7 @@ class SaraviGlEngine {
             blurFboW = (viewW / 3).coerceIn(180, 400)
             blurFboH = (viewH / 3).coerceIn(240, 640)
 
-            val bcVs = if (useEs3) SaraviShaders.VERTEX_SHADER_ES3 else SaraviShaders.VERTEX_SHADER_ES2
+            val bcVs = if (useEs3) SaraviShaders.BLUR_COPY_VERTEX_ES3 else SaraviShaders.BLUR_COPY_VERTEX_ES2
             val bcFs = if (useEs3) SaraviShaders.BLUR_COPY_FRAGMENT_ES3 else SaraviShaders.BLUR_COPY_FRAGMENT_ES2
             blurCopyProgram = linkProgram(bcVs, bcFs)
 
@@ -599,7 +593,8 @@ class SaraviGlEngine {
             }
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             blurFboReady = true
-            Log.i(TAG, "2-Pass GPU FBO Blur ready: ${blurFboW}x${blurFboH}")
+            isBlurFboActive = true
+            Log.i(TAG, "3-Tier GPU FBO Blur ready: ${blurFboW}x${blurFboH}")
         } catch (t: Throwable) {
             Log.w(TAG, "initBlurFbos fallback: ${t.message}")
             try { GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0) } catch (_: Throwable) {}
@@ -626,19 +621,24 @@ class SaraviGlEngine {
             if (bcFlipLoc >= 0) GLES20.glUniform1f(bcFlipLoc, if (s.flipY) 1f else 0f)
             drawQuad(bcPosLoc, bcTexLoc)
 
-            // Pass 1 (H -> fboB) + Pass 2 (V -> fboA): 121-tap equivalent smooth Gaussian bokeh
+            // 3-Tier Progressive Ping-Pong 11-Tap Separable Gaussian Bokeh (authentic f/1.2 - f/2.8 falloff)
             GLES20.glUseProgram(sepBlurProgram)
             if (sbSrcTexLoc >= 0) GLES20.glUniform1i(sbSrcTexLoc, 0)
 
-            val spread1 = 1.6f * (0.65f + s.bokehStrength * 0.85f)
+            val spread1 = 1.4f + s.bokehStrength * 1.4f
             runSepBlurStep(fboB, blurTexA, spread1 / blurFboW.toFloat(), 0f)
             runSepBlurStep(fboA, blurTexB, 0f, spread1 / blurFboH.toFloat())
 
-            // Second ping-pong pass for ultra-creamy f/1.2 optical DSLR defocus
-            if (s.bokehStrength > 0.45f) {
-                val spread2 = 2.6f * (0.75f + s.bokehStrength * 0.70f)
+            if (s.bokehStrength > 0.25f) {
+                val spread2 = 2.2f + s.bokehStrength * 2.0f
                 runSepBlurStep(fboB, blurTexA, spread2 / blurFboW.toFloat(), 0f)
                 runSepBlurStep(fboA, blurTexB, 0f, spread2 / blurFboH.toFloat())
+            }
+
+            if (s.bokehStrength > 0.62f) {
+                val spread3 = 3.2f + s.bokehStrength * 2.4f
+                runSepBlurStep(fboB, blurTexA, spread3 / blurFboW.toFloat(), 0f)
+                runSepBlurStep(fboA, blurTexB, 0f, spread3 / blurFboH.toFloat())
             }
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         } catch (t: Throwable) {
@@ -668,6 +668,7 @@ class SaraviGlEngine {
 
     private fun releaseBlurFbos() {
         blurFboReady = false
+        isBlurFboActive = false
         try {
             if (blurCopyProgram != 0) { GLES20.glDeleteProgram(blurCopyProgram); blurCopyProgram = 0 }
             if (sepBlurProgram != 0) { GLES20.glDeleteProgram(sepBlurProgram); sepBlurProgram = 0 }
@@ -764,41 +765,75 @@ class SaraviGlEngine {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
         if (uMaskTexLoc >= 0) GLES20.glUniform1i(uMaskTexLoc, 1)
-        if (uHasAiMaskLoc >= 0) GLES20.glUniform1f(uHasAiMaskLoc, if (hasAiMask) 1f else 0f)
 
         val useFboBlur = blurFboReady && s.bokehStrength > 0.02f
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useFboBlur) blurTexA else maskTextureId)
         if (uBlurTexLoc >= 0) GLES20.glUniform1i(uBlurTexLoc, 2)
-        if (uHasBlurTexLoc >= 0) GLES20.glUniform1f(uHasBlurTexLoc, if (useFboBlur) 1f else 0f)
 
         if (uStMatrixLoc >= 0) GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
         if (uAspectScaleLoc >= 0) GLES20.glUniform2f(uAspectScaleLoc, s.aspectScaleX, s.aspectScaleY)
         if (uShaderZoomLoc >= 0) GLES20.glUniform1f(uShaderZoomLoc, s.shaderZoom)
-        if (uDenoiseStrengthLoc >= 0) GLES20.glUniform1f(uDenoiseStrengthLoc, s.denoiseStrength)
-        if (uLowLightGainLoc >= 0) GLES20.glUniform1f(uLowLightGainLoc, s.lowLightGain)
-        if (uOpticalTimeLoc >= 0) GLES20.glUniform1f(uOpticalTimeLoc, s.opticalTime)
         if (uStabOffsetLoc >= 0) GLES20.glUniform2f(uStabOffsetLoc, s.stabOffsetX, s.stabOffsetY)
         if (uActionCropLoc >= 0) GLES20.glUniform1f(uActionCropLoc, s.actionCrop)
         if (uMirrorXLoc >= 0) GLES20.glUniform1f(uMirrorXLoc, if (s.mirrorX) 1f else 0f)
         if (uFlipYLoc >= 0) GLES20.glUniform1f(uFlipYLoc, if (s.flipY) 1f else 0f)
-        if (uTexelSizeLoc >= 0) GLES20.glUniform2f(uTexelSizeLoc, 1f / width.toFloat(), 1f / height.toFloat())
-        if (uStyleToneLoc >= 0) GLES20.glUniform1f(uStyleToneLoc, s.styleTone)
-        if (uStyleColorLoc >= 0) GLES20.glUniform1f(uStyleColorLoc, s.styleColor)
-        if (uStyleWarmthLoc >= 0) GLES20.glUniform1f(uStyleWarmthLoc, s.styleWarmth)
-        if (uIsLogFlatLoc >= 0) GLES20.glUniform1f(uIsLogFlatLoc, if (s.isLogFlat) 1f else 0f)
-        if (uIsMonoLoc >= 0) GLES20.glUniform1f(uIsMonoLoc, if (s.isMono) 1f else 0f)
-        if (uBokehStrengthLoc >= 0) GLES20.glUniform1f(uBokehStrengthLoc, s.bokehStrength)
-        if (uFocusPlaneModeLoc >= 0) GLES20.glUniform1f(uFocusPlaneModeLoc, s.focusPlaneMode)
-        if (uFocusDistanceLoc >= 0) GLES20.glUniform1f(uFocusDistanceLoc, s.focusDistance)
-        if (uFocusPointLoc >= 0) GLES20.glUniform2f(uFocusPointLoc, s.focusX, 1f - s.focusY)
-        if (uFocusRadiiLoc >= 0) GLES20.glUniform2f(uFocusRadiiLoc, s.focusRadiusX, s.focusRadiusY)
-        if (uTapColorLoc >= 0) GLES20.glUniform3f(uTapColorLoc, s.tapColorR, s.tapColorG, s.tapColorB)
-        if (uClaheBoostLoc >= 0) GLES20.glUniform1f(uClaheBoostLoc, s.claheBoost)
-        if (uSharpBoostLoc >= 0) GLES20.glUniform1f(uSharpBoostLoc, s.sharpBoost)
-        if (uPortraitLightLoc >= 0) GLES20.glUniform1f(uPortraitLightLoc, s.portraitLight)
-        if (uFocusPeakingLoc >= 0) GLES20.glUniform1f(uFocusPeakingLoc, if (s.focusPeaking) 1f else 0f)
-        if (uZebraEnabledLoc >= 0) GLES20.glUniform1f(uZebraEnabledLoc, if (s.zebraEnabled) 1f else 0f)
+
+        // Packed vec4 Fragment uniforms (zero overlap with VS uniforms)
+        val styleFlags = when {
+            s.isLogFlat -> 1f
+            s.isMono -> 2f
+            else -> 0f
+        }
+        if (uTexelBlurLoc >= 0) GLES20.glUniform4f(
+            uTexelBlurLoc,
+            1f / width.toFloat(),
+            1f / height.toFloat(),
+            if (useFboBlur) 1f else 0f,
+            if (hasAiMask) 1f else 0f
+        )
+        if (uOpticalParamsLoc >= 0) GLES20.glUniform4f(
+            uOpticalParamsLoc,
+            s.shaderZoom,
+            s.denoiseStrength,
+            s.lowLightGain,
+            s.opticalTime
+        )
+        if (uStyleParamsLoc >= 0) GLES20.glUniform4f(
+            uStyleParamsLoc,
+            s.styleTone,
+            s.styleColor,
+            s.styleWarmth,
+            styleFlags
+        )
+        if (uFocusConfigLoc >= 0) GLES20.glUniform4f(
+            uFocusConfigLoc,
+            s.bokehStrength,
+            s.focusPlaneMode,
+            s.focusDistance,
+            s.portraitLight
+        )
+        if (uFocusGeomLoc >= 0) GLES20.glUniform4f(
+            uFocusGeomLoc,
+            s.focusX,
+            1f - s.focusY,
+            s.focusRadiusX,
+            s.focusRadiusY
+        )
+        if (uTapColorDataLoc >= 0) GLES20.glUniform4f(
+            uTapColorDataLoc,
+            s.tapColorR,
+            s.tapColorG,
+            s.tapColorB,
+            1.0f
+        )
+        if (uEnhanceFlagsLoc >= 0) GLES20.glUniform4f(
+            uEnhanceFlagsLoc,
+            s.claheBoost,
+            s.sharpBoost,
+            if (s.focusPeaking) 1f else 0f,
+            if (s.zebraEnabled) 1f else 0f
+        )
 
         GLES20.glEnableVertexAttribArray(aPositionLoc)
         GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)

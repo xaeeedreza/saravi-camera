@@ -28,8 +28,9 @@ enum class FlashMode {
 
 enum class FocusPlaneMode(val shortLabel: String) {
     AUTO_SUBJECT("AF"),
-    NEAR_BG_BLUR("NEAR"),
-    FAR_FG_BLUR("FAR")
+    NEAR_BG_BLUR("BG"),
+    FAR_FG_BLUR("FG"),
+    TILT_PLANE("TILT")
 }
 
 enum class VideoFpsMode(val fps: Int) {

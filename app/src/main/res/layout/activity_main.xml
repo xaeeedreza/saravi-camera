@@ -193,7 +193,7 @@
                 android:gravity="center"
                 android:paddingStart="10dp"
                 android:paddingEnd="10dp"
-                android:text="SARAVI v3.3 • CANON 18-55"
+                android:text="SARAVI v3.4 • CANON 18-55"
                 android:textColor="@color/text_primary"
                 android:textSize="9.5sp"
                 android:textStyle="bold" />
@@ -516,6 +516,20 @@
                 android:paddingEnd="10dp"
                 android:text="BLUR FG"
                 android:textColor="@color/saravi_teal"
+                android:textSize="10sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnTapTilt"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_pill_glass"
+                android:gravity="center"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="TILT"
+                android:textColor="@color/saravi_amber"
                 android:textSize="10sp"
                 android:textStyle="bold" />
 

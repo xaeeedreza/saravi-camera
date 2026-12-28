@@ -238,38 +238,47 @@ object MultiFrameEngine {
 
                     val nx = x.toFloat() / max(1, w - 1).toFloat()
 
-                    // AI-Matte + Selective Color-Affinity 2-Pass Separable Blur (matches live GPU FBO 1:1!)
+                    // AI-Matte + Joint Bilateral + Tilt-Shift 2-Pass Separable Blur (matches live GPU FBO 1:1!)
                     if (doBokeh && blurLayer != null) {
-                        val dx = (nx - focusX) / max(focusRadiusX, 0.08f)
-                        val dy = (ny - focusY) / max(focusRadiusY, 0.09f)
-                        val dist = sqrt(dx * dx + dy * dy)
-                        val coreZone = 1f - smoothstep(0.62f, 1.18f, dist)
-                        val cDist = sqrt((cCb - tapCb) * (cCb - tapCb) + (cCr - tapCr) * (cCr - tapCr)) / 255f
-                        val colorAffinity = 1f - smoothstep(0.05f, 0.22f, cDist * 1.5f)
-                        val tapZone = max(coreZone, colorAffinity * (1f - smoothstep(0.75f, 1.55f, dist)) * 0.85f)
-                        val focusZone = if (hasMask) {
-                            val mxIdx = (nx * (maskW - 1)).roundToInt().coerceIn(0, maskW - 1)
-                            val maskVal = (aiMask!![myIdx + mxIdx].toInt() and 0xFF) / 255f
-                            max(smoothstep(0.30f, 0.65f, maskVal), coreZone * 0.60f)
+                        val coc = if (focusPlaneMode == FocusPlaneMode.TILT_PLANE) {
+                            val bandDist = abs(ny - focusY) / max(focusRadiusY * 0.65f, 0.06f)
+                            val planeSharp = 1f - smoothstep(0.45f, 1.35f, bandDist)
+                            (1f - planeSharp) * bokehStrength
                         } else {
-                            tapZone
+                            val dx = (nx - focusX) / max(focusRadiusX, 0.08f)
+                            val dy = (ny - focusY) / max(focusRadiusY, 0.09f)
+                            val dist = sqrt(dx * dx + dy * dy)
+                            val coreZone = 1f - smoothstep(0.55f, 1.15f, dist)
+                            val chromaDiff = (sqrt((cCb - tapCb) * (cCb - tapCb) + (cCr - tapCr) * (cCr - tapCr)) / 255f) * 1.85f
+                            val lumaDiff = (abs(cY - (0.299f * tapR + 0.587f * tapG + 0.114f * tapB)) / 255f) * 0.55f
+                            val colorAffinity = 1f - smoothstep(0.06f, 0.24f, chromaDiff + lumaDiff)
+                            val outerReach = 1f - smoothstep(0.65f, 1.75f, dist)
+                            var objectZone = max(coreZone * (0.45f + 0.55f * colorAffinity), colorAffinity * outerReach * 0.95f).coerceIn(0f, 1f)
+                            objectZone = max(objectZone, 1f - smoothstep(0.32f, 0.68f, dist))
+                            val focusZone = if (hasMask) {
+                                val mxIdx = (nx * (maskW - 1)).roundToInt().coerceIn(0, maskW - 1)
+                                val maskVal = (aiMask!![myIdx + mxIdx].toInt() and 0xFF) / 255f
+                                max(smoothstep(0.30f, 0.65f, maskVal), objectZone * 0.65f)
+                            } else {
+                                objectZone
+                            }
+                            if (focusPlaneMode == FocusPlaneMode.FAR_FG_BLUR) {
+                                focusZone * bokehStrength
+                            } else {
+                                (1f - focusZone) * bokehStrength
+                            }
                         }
-
-                        val coc = if (focusPlaneMode == FocusPlaneMode.FAR_FG_BLUR) {
-                            focusZone * bokehStrength
-                        } else {
-                            (1f - focusZone) * bokehStrength
-                        }
-                        if (coc > 0.02f) {
+                        if (coc > 0.01f) {
+                            val blendAmt = smoothstep(0f, 0.92f, coc.coerceIn(0f, 1f))
                             val bx = (x / 2).coerceIn(0, blurW - 1)
                             val by = (y / 2).coerceIn(0, blurH - 1)
                             val bp = blurLayer[by * blurW + bx]
                             val br = ((bp shr 16) and 0xFF).toFloat()
                             val bg = ((bp shr 8) and 0xFF).toFloat()
                             val bb = (bp and 0xFF).toFloat()
-                            r = r * (1f - coc) + br * coc
-                            g = g * (1f - coc) + bg * coc
-                            b = b * (1f - coc) + bb * coc
+                            r = r * (1f - blendAmt) + br * blendAmt
+                            g = g * (1f - blendAmt) + bg * blendAmt
+                            b = b * (1f - blendAmt) + bb * blendAmt
                         }
                     }
 
