@@ -4,6 +4,7 @@ import android.graphics.SurfaceTexture
 import android.opengl.*
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -56,7 +57,7 @@ class SaraviGlEngine {
         val zebraEnabled: Boolean = false
     )
 
-    private val glThread = HandlerThread("SaraviGlEngine").also { it.start() }
+    private val glThread = HandlerThread("SaraviGlEngine", Process.THREAD_PRIORITY_URGENT_DISPLAY).also { it.start() }
     private val glHandler = Handler(glThread.looper)
     private val initialized = AtomicBoolean(false)
 
@@ -88,8 +89,45 @@ class SaraviGlEngine {
     var liveFps: Int = 0
         private set
 
+    @Volatile
+    var lastGpuMs: Float = 0f
+        private set
+
+    @Volatile
+    var activeShaderTier: String = "1T"
+        private set
+
     private var fpsWindowStartMs = 0L
     private var fpsWindowFrames = 0
+    private var fastProgram = 0
+    private var fullProgram = 0
+    private var fastLocs: ProgramLocs? = null
+    private var fullLocs: ProgramLocs? = null
+    private var currentBoundEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var smoothGpuMs = 18.0f
+
+    private class ProgramLocs(prog: Int) {
+        val aPosition = GLES20.glGetAttribLocation(prog, "aPosition")
+        val aTexCoord = GLES20.glGetAttribLocation(prog, "aTexCoord")
+        val uStMatrix = GLES20.glGetUniformLocation(prog, "uStMatrix")
+        val uAspectScale = GLES20.glGetUniformLocation(prog, "uAspectScale")
+        val uShaderZoom = GLES20.glGetUniformLocation(prog, "uShaderZoom")
+        val uStabOffset = GLES20.glGetUniformLocation(prog, "uStabOffset")
+        val uActionCrop = GLES20.glGetUniformLocation(prog, "uActionCrop")
+        val uMirrorX = GLES20.glGetUniformLocation(prog, "uMirrorX")
+        val uFlipY = GLES20.glGetUniformLocation(prog, "uFlipY")
+        val uCameraTex = GLES20.glGetUniformLocation(prog, "uCameraTex")
+        val uMaskTex = GLES20.glGetUniformLocation(prog, "uMaskTex")
+        val uBlurTex = GLES20.glGetUniformLocation(prog, "uBlurTex")
+        val uBlurMidTex = GLES20.glGetUniformLocation(prog, "uBlurMidTex")
+        val uTexelBlur = GLES20.glGetUniformLocation(prog, "uTexelBlur")
+        val uOpticalParams = GLES20.glGetUniformLocation(prog, "uOpticalParams")
+        val uStyleParams = GLES20.glGetUniformLocation(prog, "uStyleParams")
+        val uFocusConfig = GLES20.glGetUniformLocation(prog, "uFocusConfig")
+        val uFocusGeom = GLES20.glGetUniformLocation(prog, "uFocusGeom")
+        val uTapColorData = GLES20.glGetUniformLocation(prog, "uTapColorData")
+        val uEnhanceFlags = GLES20.glGetUniformLocation(prog, "uEnhanceFlags")
+    }
 
     @Volatile
     var onFrameRendered: (() -> Unit)? = null
@@ -295,6 +333,7 @@ class SaraviGlEngine {
                 if (!EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                     throw RuntimeException("eglMakeCurrent failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
                 }
+                currentBoundEglSurface = previewEglSurface
                 isUsingDirectBypass = false
                 cameraSurfaceTexture?.let { onReady(it, activeGlVersion) }
             } catch (t: Throwable) {
@@ -348,10 +387,22 @@ class SaraviGlEngine {
             }
 
             val vsSrc = if (useEs3) SaraviShaders.VERTEX_SHADER_ES3 else SaraviShaders.VERTEX_SHADER_ES2
-            val fsSrc = if (useEs3) SaraviShaders.FRAGMENT_SHADER_ES3 else SaraviShaders.FRAGMENT_SHADER_ES2
-            if (initProgram(vsSrc, fsSrc)) {
+            val fastFs = if (useEs3) SaraviShaders.FAST_1TAP_FRAGMENT_ES3 else SaraviShaders.FAST_1TAP_FRAGMENT_ES2
+            val fullFs = if (useEs3) SaraviShaders.FRAGMENT_SHADER_ES3 else SaraviShaders.FRAGMENT_SHADER_ES2
+            fastProgram = linkProgram(vsSrc, fastFs)
+            if (initProgram(vsSrc, fullFs)) {
+                fullProgram = program
+                fullLocs = ProgramLocs(fullProgram)
+                if (fastProgram != 0) fastLocs = ProgramLocs(fastProgram)
                 isFullShaderActive = true
-                shaderDiagnostic = "FULL:$tag"
+                shaderDiagnostic = "1T+5T:$tag"
+            } else if (fastProgram != 0) {
+                program = fastProgram
+                fastLocs = ProgramLocs(fastProgram)
+                fullProgram = 0
+                fullLocs = null
+                isFullShaderActive = true
+                shaderDiagnostic = "1T:$tag"
             } else {
                 val fullErr = lastInitDiagnostic
                 if (!useEs3 && initProgram(SaraviShaders.PASSTHROUGH_VERTEX_ES2, SaraviShaders.PASSTHROUGH_FRAGMENT_ES2)) {
@@ -365,8 +416,10 @@ class SaraviGlEngine {
                     return false
                 }
             }
+            currentBoundEglSurface = previewEglSurface
+            try { EGL14.eglSwapInterval(eglDisplay, 0) } catch (_: Throwable) {}
 
-            // Create OES + GL_RGBA AI Mask textures + 3-Tier Blur FBOs WHILE window EGL context IS CURRENT!
+            // Create OES + GL_RGBA AI Mask textures + Dual-Kawase Blur FBOs WHILE window EGL context IS CURRENT!
             initTextures()
             if (isFullShaderActive) {
                 initBlurFbos(useEs3, previewWidth, previewHeight)
@@ -418,6 +471,7 @@ class SaraviGlEngine {
                     EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                     EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
                     previewEglSurface = EGL14.EGL_NO_SURFACE
+                    currentBoundEglSurface = EGL14.EGL_NO_SURFACE
                 }
                 previewWindowSurface?.release()
                 previewWindowSurface = null
@@ -554,12 +608,13 @@ class SaraviGlEngine {
     private fun initBlurFbos(useEs3: Boolean, viewW: Int, viewH: Int) {
         releaseBlurFbos()
         try {
-            l1W = (viewW / 4).coerceIn(120, 270)
-            l1H = (viewH / 4).coerceIn(160, 480)
-            l2W = (l1W / 2).coerceIn(60, 140)
-            l2H = (l1H / 2).coerceIn(80, 240)
-            l3W = (l2W / 2).coerceIn(32, 72)
-            l3H = (l2H / 2).coerceIn(40, 120)
+            val div = if (useEs3) 4 else 6
+            l1W = (viewW / div).coerceIn(96, 220)
+            l1H = (viewH / div).coerceIn(144, 384)
+            l2W = (l1W / 2).coerceIn(48, 112)
+            l2H = (l1H / 2).coerceIn(72, 192)
+            l3W = (l2W / 2).coerceIn(28, 60)
+            l3H = (l2H / 2).coerceIn(36, 96)
 
             val bcVs = if (useEs3) SaraviShaders.BLUR_COPY_VERTEX_ES3 else SaraviShaders.BLUR_COPY_VERTEX_ES2
             val bcFs = if (useEs3) SaraviShaders.BLUR_COPY_FRAGMENT_ES3 else SaraviShaders.BLUR_COPY_FRAGMENT_ES2
@@ -736,10 +791,20 @@ class SaraviGlEngine {
         }
     }
 
+    private fun ensureCurrent(surf: EGLSurface): Boolean {
+        if (currentBoundEglSurface === surf) return true
+        if (EGL14.eglMakeCurrent(eglDisplay, surf, surf, eglContext)) {
+            currentBoundEglSurface = surf
+            return true
+        }
+        return false
+    }
+
     private fun renderFrame(st: SurfaceTexture) {
-        if (!initialized.get() || previewEglSurface === EGL14.EGL_NO_SURFACE || program == 0) return
+        if (!initialized.get() || previewEglSurface === EGL14.EGL_NO_SURFACE || (program == 0 && fastProgram == 0)) return
+        val tStartNs = System.nanoTime()
         try {
-            if (!EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) return
+            if (!ensureCurrent(previewEglSurface)) return
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
             uploadMaskIfDirty()
@@ -767,11 +832,11 @@ class SaraviGlEngine {
                     val nowNs = System.nanoTime()
                     if (encoderStartNs == 0L) encoderStartNs = nowNs
                     val relNs = (nowNs - encoderStartNs).coerceAtLeast(0L)
-                    // Zero duplicate postDelayed flood: encode every real camera frame once at monotonic wall PTS!
                     if (lastEncoderPtsNs == 0L || (relNs - lastEncoderPtsNs) >= 14_000_000L) {
                         val baseTsNs = relNs.coerceAtLeast(lastEncoderPtsNs + 16_666_666L)
                         val encodeState = s.copy(focusPeaking = false, zebraEnabled = false)
-                        if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
+                        if (ensureCurrent(encoderEglSurface)) {
+                            try { EGL14.eglSwapInterval(eglDisplay, 0) } catch (_: Throwable) {}
                             drawPass(encoderWidth, encoderHeight, encodeState)
                             EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, baseTsNs)
                             EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
@@ -780,6 +845,9 @@ class SaraviGlEngine {
                     }
                 }
             }
+            val gpuMs = ((System.nanoTime() - tStartNs) / 1_000_000.0f)
+            lastGpuMs = gpuMs
+            smoothGpuMs = smoothGpuMs * 0.85f + gpuMs * 0.15f
         } catch (t: Throwable) {
             Log.w(TAG, "renderFrame skipped: ${t.message}")
         }
@@ -787,98 +855,96 @@ class SaraviGlEngine {
 
     private fun drawPass(width: Int, height: Int, s: RenderState) {
         GLES20.glViewport(0, 0, width, height)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        GLES20.glUseProgram(program)
+        // Adaptive shader tier: use blazing 1-tap OES by default on GLES2 or slow GPUs (>=20ms),
+        // upgrade to 5-tap CAS only when explicitly needed (Peaking/Zebra) or fast GPU (<20ms)!
+        val wantFull = fullProgram != 0 && fullLocs != null &&
+            (s.focusPeaking || s.zebraEnabled || (activeGlVersion >= 3 && smoothGpuMs < 20.0f))
+        val useFast = fastProgram != 0 && fastLocs != null && !wantFull
+        val activeProg = when {
+            useFast -> fastProgram
+            fullProgram != 0 -> fullProgram
+            else -> program
+        }
+        activeShaderTier = when {
+            !isFullShaderActive -> "RAW"
+            useFast -> "1T"
+            else -> "5T"
+        }
+        GLES20.glUseProgram(activeProg)
+
+        val locs = if (useFast) fastLocs else fullLocs
+        val pPos = locs?.aPosition ?: aPositionLoc
+        val pTex = locs?.aTexCoord ?: aTexCoordLoc
+        val pSt = locs?.uStMatrix ?: uStMatrixLoc
+        val pAsp = locs?.uAspectScale ?: uAspectScaleLoc
+        val pZm = locs?.uShaderZoom ?: uShaderZoomLoc
+        val pStab = locs?.uStabOffset ?: uStabOffsetLoc
+        val pAct = locs?.uActionCrop ?: uActionCropLoc
+        val pMir = locs?.uMirrorX ?: uMirrorXLoc
+        val pFlp = locs?.uFlipY ?: uFlipYLoc
+        val pCam = locs?.uCameraTex ?: uCameraTexLoc
+        val pMsk = locs?.uMaskTex ?: uMaskTexLoc
+        val pBlr = locs?.uBlurTex ?: uBlurTexLoc
+        val pMid = locs?.uBlurMidTex ?: uBlurMidTexLoc
+        val pTxB = locs?.uTexelBlur ?: uTexelBlurLoc
+        val pOpt = locs?.uOpticalParams ?: uOpticalParamsLoc
+        val pSty = locs?.uStyleParams ?: uStyleParamsLoc
+        val pFc = locs?.uFocusConfig ?: uFocusConfigLoc
+        val pFg = locs?.uFocusGeom ?: uFocusGeomLoc
+        val pTap = locs?.uTapColorData ?: uTapColorDataLoc
+        val pEnh = locs?.uEnhanceFlags ?: uEnhanceFlagsLoc
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        if (uCameraTexLoc >= 0) GLES20.glUniform1i(uCameraTexLoc, 0)
+        if (pCam >= 0) GLES20.glUniform1i(pCam, 0)
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
-        if (uMaskTexLoc >= 0) GLES20.glUniform1i(uMaskTexLoc, 1)
+        if (pMsk >= 0) GLES20.glUniform1i(pMsk, 1)
 
         val useFboBlur = blurFboReady && s.bokehStrength > 0.02f
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useFboBlur) texL2 else maskTextureId)
-        if (uBlurTexLoc >= 0) GLES20.glUniform1i(uBlurTexLoc, 2)
+        if (pBlr >= 0) GLES20.glUniform1i(pBlr, 2)
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useFboBlur) texL1 else maskTextureId)
-        if (uBlurMidTexLoc >= 0) GLES20.glUniform1i(uBlurMidTexLoc, 3)
+        if (pMid >= 0) GLES20.glUniform1i(pMid, 3)
 
-        if (uStMatrixLoc >= 0) GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
-        if (uAspectScaleLoc >= 0) GLES20.glUniform2f(uAspectScaleLoc, s.aspectScaleX, s.aspectScaleY)
-        if (uShaderZoomLoc >= 0) GLES20.glUniform1f(uShaderZoomLoc, s.shaderZoom)
-        if (uStabOffsetLoc >= 0) GLES20.glUniform2f(uStabOffsetLoc, s.stabOffsetX, s.stabOffsetY)
-        if (uActionCropLoc >= 0) GLES20.glUniform1f(uActionCropLoc, s.actionCrop)
-        if (uMirrorXLoc >= 0) GLES20.glUniform1f(uMirrorXLoc, if (s.mirrorX) 1f else 0f)
-        if (uFlipYLoc >= 0) GLES20.glUniform1f(uFlipYLoc, if (s.flipY) 1f else 0f)
+        if (pSt >= 0) GLES20.glUniformMatrix4fv(pSt, 1, false, stMatrix, 0)
+        if (pAsp >= 0) GLES20.glUniform2f(pAsp, s.aspectScaleX, s.aspectScaleY)
+        if (pZm >= 0) GLES20.glUniform1f(pZm, s.shaderZoom)
+        if (pStab >= 0) GLES20.glUniform2f(pStab, s.stabOffsetX, s.stabOffsetY)
+        if (pAct >= 0) GLES20.glUniform1f(pAct, s.actionCrop)
+        if (pMir >= 0) GLES20.glUniform1f(pMir, if (s.mirrorX) 1f else 0f)
+        if (pFlp >= 0) GLES20.glUniform1f(pFlp, if (s.flipY) 1f else 0f)
 
-        // Packed vec4 Fragment uniforms (zero overlap with VS uniforms)
         val styleFlags = when {
             s.isLogFlat -> 1f
             s.isMono -> 2f
             else -> 0f
         }
-        if (uTexelBlurLoc >= 0) GLES20.glUniform4f(
-            uTexelBlurLoc,
+        if (pTxB >= 0) GLES20.glUniform4f(
+            pTxB,
             1f / width.toFloat(),
             1f / height.toFloat(),
             if (useFboBlur) 1f else 0f,
             if (hasAiMask) 1f else 0f
         )
-        if (uOpticalParamsLoc >= 0) GLES20.glUniform4f(
-            uOpticalParamsLoc,
-            s.shaderZoom,
-            s.denoiseStrength,
-            s.lowLightGain,
-            s.opticalTime
-        )
-        if (uStyleParamsLoc >= 0) GLES20.glUniform4f(
-            uStyleParamsLoc,
-            s.styleTone,
-            s.styleColor,
-            s.styleWarmth,
-            styleFlags
-        )
-        if (uFocusConfigLoc >= 0) GLES20.glUniform4f(
-            uFocusConfigLoc,
-            s.bokehStrength,
-            s.focusPlaneMode,
-            s.focusDistance,
-            s.portraitLight
-        )
-        if (uFocusGeomLoc >= 0) GLES20.glUniform4f(
-            uFocusGeomLoc,
-            s.focusX,
-            1f - s.focusY,
-            s.focusRadiusX,
-            s.focusRadiusY
-        )
-        if (uTapColorDataLoc >= 0) GLES20.glUniform4f(
-            uTapColorDataLoc,
-            s.tapColorR,
-            s.tapColorG,
-            s.tapColorB,
-            s.tapTolerance
-        )
-        if (uEnhanceFlagsLoc >= 0) GLES20.glUniform4f(
-            uEnhanceFlagsLoc,
-            s.claheBoost,
-            s.sharpBoost,
-            if (s.focusPeaking) 1f else 0f,
-            if (s.zebraEnabled) 1f else 0f
-        )
+        if (pOpt >= 0) GLES20.glUniform4f(pOpt, s.shaderZoom, s.denoiseStrength, s.lowLightGain, s.opticalTime)
+        if (pSty >= 0) GLES20.glUniform4f(pSty, s.styleTone, s.styleColor, s.styleWarmth, styleFlags)
+        if (pFc >= 0) GLES20.glUniform4f(pFc, s.bokehStrength, s.focusPlaneMode, s.focusDistance, s.portraitLight)
+        if (pFg >= 0) GLES20.glUniform4f(pFg, s.focusX, 1f - s.focusY, s.focusRadiusX, s.focusRadiusY)
+        if (pTap >= 0) GLES20.glUniform4f(pTap, s.tapColorR, s.tapColorG, s.tapColorB, s.tapTolerance)
+        if (pEnh >= 0) GLES20.glUniform4f(pEnh, s.claheBoost, s.sharpBoost, if (s.focusPeaking) 1f else 0f, if (s.zebraEnabled) 1f else 0f)
 
-        GLES20.glEnableVertexAttribArray(aPositionLoc)
-        GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
-        GLES20.glEnableVertexAttribArray(aTexCoordLoc)
-        GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, quadTexCoords)
+        GLES20.glEnableVertexAttribArray(pPos)
+        GLES20.glVertexAttribPointer(pPos, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
+        GLES20.glEnableVertexAttribArray(pTex)
+        GLES20.glVertexAttribPointer(pTex, 2, GLES20.GL_FLOAT, false, 0, quadTexCoords)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        GLES20.glDisableVertexAttribArray(aPositionLoc)
-        GLES20.glDisableVertexAttribArray(aTexCoordLoc)
+        GLES20.glDisableVertexAttribArray(pPos)
+        GLES20.glDisableVertexAttribArray(pTex)
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -902,10 +968,16 @@ class SaraviGlEngine {
         try {
             cameraSurfaceTexture?.release()
             cameraSurfaceTexture = null
-            if (program != 0) {
-                GLES20.glDeleteProgram(program)
-                program = 0
+            if (fastProgram != 0 && fastProgram != fullProgram) {
+                GLES20.glDeleteProgram(fastProgram)
             }
+            if (fullProgram != 0) {
+                GLES20.glDeleteProgram(fullProgram)
+            } else if (program != 0 && program != fastProgram) {
+                GLES20.glDeleteProgram(program)
+            }
+            fastProgram = 0; fullProgram = 0; program = 0; fastLocs = null; fullLocs = null
+            currentBoundEglSurface = EGL14.EGL_NO_SURFACE
             releaseBlurFbos()
             if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
                 // Always unbind current context/surfaces before destroying on Mali EGL!

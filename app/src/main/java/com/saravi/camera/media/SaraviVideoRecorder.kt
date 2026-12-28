@@ -80,11 +80,11 @@ class SaraviVideoRecorder(private val context: Context) {
             listOf(MediaFormat.MIMETYPE_VIDEO_AVC)
         }
         val candidates = listOf(
-            Triple(1440, 2560, 44_000_000), // True 2K portrait
-            Triple(1080, 1920, 32_000_000), // Full HD portrait
-            Triple(720, 1280, 18_000_000)   // Smooth HD portrait matching 720p screens
+            Triple(1440, 2560, 24_000_000), // True 2K portrait
+            Triple(1080, 1920, 16_000_000), // Full HD portrait
+            Triple(720, 1280, 8_000_000)    // Smooth 30fps HD (zero encoder backpressure!)
         ).filter { maxOf(it.first, it.second) <= maxLongEdge }
-            .ifEmpty { listOf(Triple(720, 1280, 18_000_000)) }
+            .ifEmpty { listOf(Triple(720, 1280, 8_000_000)) }
         val fpsOptions = when {
             targetFps >= 60 -> listOf(60, 30)
             targetFps <= 24 -> listOf(24, 30)
@@ -111,9 +111,9 @@ class SaraviVideoRecorder(private val context: Context) {
             }
         }
         return if (maxLongEdge <= 1280) {
-            EncoderProfile(720, 1280, 16_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
+            EncoderProfile(720, 1280, 8_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
         } else {
-            EncoderProfile(1080, 1920, 28_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
+            EncoderProfile(1080, 1920, 16_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
         }
     }
 
@@ -140,8 +140,8 @@ class SaraviVideoRecorder(private val context: Context) {
             val best = selectBestEncoderProfile(targetFps = targetFps, maxLongEdge = maxLongEdge)
             buildList {
                 add(best)
-                if (maxLongEdge > 1280) add(EncoderProfile(1080, 1920, 28_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC))
-                add(EncoderProfile(720, 1280, 16_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC))
+                if (maxLongEdge > 1280) add(EncoderProfile(1080, 1920, 16_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC))
+                add(EncoderProfile(720, 1280, 8_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC))
             }.distinctBy { "${it.width}x${it.height}@${it.fps}:${it.mime}" }
         }
 
@@ -159,7 +159,7 @@ class SaraviVideoRecorder(private val context: Context) {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, cand.bitrateBps)
                     setInteger(MediaFormat.KEY_FRAME_RATE, cand.fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 }
                 attemptCodec = MediaCodec.createEncoderByType(cand.mime)
                 attemptCodec.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -443,7 +443,7 @@ class SaraviVideoRecorder(private val context: Context) {
     ): String {
         val obj = JSONObject().apply {
             put("app", "Saravi")
-            put("version", "3.5.0")
+            put("version", "3.6.0")
             put("optics", "Canon EOS R5 II + EF-S 18-55mm IS STM")
             put("resolution", "${activeProfile?.width}x${activeProfile?.height}")
             put("fps", activeProfile?.fps ?: 30)

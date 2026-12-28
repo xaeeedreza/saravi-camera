@@ -104,6 +104,10 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private var activeStreamMode = "INIT"
     private var activeGlTag = "GLES"
     private var useDirectBypass = false
+    private var userForcedHwDirect = false
+    private var directFpsWindowStartMs = 0L
+    private var directFpsWindowFrames = 0
+    private var directLiveFps = 0
 
     private var mirrorEnabled = false
     private var flipVerticalEnabled = false
@@ -258,8 +262,9 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 glEngine.clearAiMask()
             }
 
-            if (!isRecording && glEngine.liveFps != lastLiveFpsShown && glEngine.liveFps > 0) {
-                lastLiveFpsShown = glEngine.liveFps
+            val shownLiveFps = if (useDirectBypass) directLiveFps else glEngine.liveFps
+            if (!isRecording && shownLiveFps != lastLiveFpsShown && shownLiveFps > 0) {
+                lastLiveFpsShown = shownLiveFps
                 updateStatusBadge()
             }
 
@@ -277,10 +282,10 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 val mm = sec / 60L
                 val ss = sec % 60L
                 val vu = (videoRecorder.lastAudioLevel * 100).roundToInt()
-                val recTag = if (isDirectRecording) "DIR" else activeGlTag
+                val recTag = if (isDirectRecording) "HW" else "${activeGlTag}:${glEngine.activeShaderTier}"
                 val resTag = videoRecorder.activeProfile?.let { "${it.width}x${it.height}" } ?: "REC"
-                val shownFps = if (glEngine.liveFps > 0) glEngine.liveFps else fpsMode.fps
-                binding.tvStatusBadge.text = String.format("REC %02d:%02d • %s %dfps %s • %s • MIC %d%%", mm, ss, resTag, shownFps, speedMode.shortLabel, recTag, vu)
+                val shownFps = if (shownLiveFps > 0) shownLiveFps else fpsMode.fps
+                binding.tvStatusBadge.text = String.format("REC %02d:%02d • %s %dfps • %s • MIC %d%%", mm, ss, resTag, shownFps, recTag, vu)
             }
             uiHandler.postDelayed(this, 66L)
         }
@@ -442,12 +447,29 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 return true
             }
             override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
-                if (useDirectBypass) durabilityGuard.markFrameAlive()
+                if (useDirectBypass) {
+                    durabilityGuard.markFrameAlive()
+                    val now = System.currentTimeMillis()
+                    if (directFpsWindowStartMs == 0L) directFpsWindowStartMs = now
+                    directFpsWindowFrames++
+                    val dt = now - directFpsWindowStartMs
+                    if (dt >= 1000L) {
+                        directLiveFps = ((directFpsWindowFrames * 1000f) / dt.toFloat()).toInt().coerceAtLeast(1)
+                        directFpsWindowFrames = 0
+                        directFpsWindowStartMs = now
+                    }
+                }
             }
         }
     }
 
     private fun attachGlAndOpen(surface: SurfaceTexture, w: Int, h: Int) {
+        if (userForcedHwDirect) {
+            useDirectBypass = true
+            activeGlTag = "HW"
+            if (hasCameraPermission()) requestOpenCamera(delayMs = 40L)
+            return
+        }
         glEngine.attachPreviewSurface(
             viewSurfaceTexture = surface,
             width = w,
@@ -564,6 +586,32 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             }
             updateOpticalToggleVisuals()
             pushTuning()
+        }
+
+        binding.btnHwDirect.setOnClickListener {
+            if (isRecording) return@setOnClickListener
+            userForcedHwDirect = !userForcedHwDirect
+            directFpsWindowStartMs = 0L
+            directFpsWindowFrames = 0
+            directLiveFps = 0
+            lastLiveFpsShown = 0
+            if (userForcedHwDirect) {
+                useDirectBypass = true
+                activeGlTag = "HW"
+                binding.btnHwDirect.text = "HW:30"
+                binding.btnHwDirect.setTextColor(ContextCompat.getColor(this, R.color.saravi_amber))
+                requestOpenCamera(delayMs = 40L)
+                Toast.makeText(this, "Direct Hardware Camera2 (Stock 30fps Parity)", Toast.LENGTH_SHORT).show()
+            } else {
+                useDirectBypass = false
+                binding.btnHwDirect.text = "GL:1T"
+                binding.btnHwDirect.setTextColor(ContextCompat.getColor(this, R.color.saravi_teal))
+                val st = viewSurfaceTexture
+                if (st != null) attachGlAndOpen(st, viewWidth, viewHeight)
+                else requestOpenCamera(delayMs = 40L)
+                Toast.makeText(this, "Saravi Fast 1-Tap GL Pipeline", Toast.LENGTH_SHORT).show()
+            }
+            updateStatusBadge()
         }
 
         binding.btnHdr.setOnClickListener {
@@ -1412,10 +1460,12 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
         val s = cameraEngine.activeSensor ?: return
         val split = cameraEngine.lensCoordinator.splitZoom(s, currentUiZoom)
         val role = if (s.isFrontFacing) "SELFIE" else if (s.role == LensRole.REAR_ULTRA) "ULTRA" else "REAR"
-        val fpsLabel = if (glEngine.liveFps > 0) "${glEngine.liveFps}fps" else "${fpsMode.fps}fps"
+        val live = if (useDirectBypass) directLiveFps else glEngine.liveFps
+        val fpsLabel = if (live > 0) "${live}fps" else "${fpsMode.fps}fps"
+        val gpuTag = if (useDirectBypass) "HW" else "${glEngine.lastGpuMs.roundToInt()}ms ${glEngine.activeShaderTier}"
         binding.tvStatusBadge.text = String.format(
-            "%s %dmm (%.1fx) • %s • %s",
-            role, split.equivMm, split.uiZoom, fpsLabel, activeGlTag
+            "%s %dmm • %s • %s",
+            role, split.equivMm, fpsLabel, gpuTag
         )
     }
 
@@ -1472,11 +1522,12 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private fun showHardwareInspectorDialog() {
         val quirks = SaraviQuirks.activeProfile
         val sb = StringBuilder()
-        sb.appendLine("Saravi v3.5.0 • ${quirks.profileName}")
+        sb.appendLine("Saravi v3.6.0 • ${quirks.profileName}")
         sb.appendLine("Optics: Canon EOS R5 II + EF-S 18-55mm IS STM")
         sb.appendLine("Auto-Evolution: ${autoEvolution.statusSummary()}")
-        sb.appendLine("AI Seg: ${if (segmenter.isAvailable) "ML Kit Selfie ACTIVE" else "fallback"} | Pipeline: $activeGlTag / $activeStreamMode | LiveFPS: ${glEngine.liveFps}")
-        sb.appendLine("FullShader: ${glEngine.isFullShaderActive} | DualKawase: ${glEngine.isBlurFboActive} | AF State: ${cameraEngine.lastAfStateName}")
+        sb.appendLine("AI Seg: ${if (segmenter.isAvailable) "ML Kit Selfie ACTIVE" else "fallback"} | Pipeline: $activeGlTag / $activeStreamMode | Tier: ${glEngine.activeShaderTier}")
+        sb.appendLine("LiveFPS: ${if (useDirectBypass) directLiveFps else glEngine.liveFps} | GPU: ${String.format("%.1f", glEngine.lastGpuMs)}ms | AF State: ${cameraEngine.lastAfStateName}")
+        sb.appendLine("FullShader: ${glEngine.isFullShaderActive} | DualKawase: ${glEngine.isBlurFboActive}")
         sb.appendLine("GL Diag: ${glEngine.lastInitDiagnostic}")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
         sb.appendLine("Safe HW ISP Zoom Cap: ${quirks.maxSafeHardwareZoom}x (GPU up to ${quirks.defaultMaxVirtualZoom}x)")
