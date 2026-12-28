@@ -71,7 +71,8 @@ class SaraviVideoRecorder(private val context: Context) {
 
     fun selectBestEncoderProfile(
         preferHevc: Boolean = SaraviQuirks.activeProfile.allowHevcIfSupported,
-        targetFps: Int = SaraviQuirks.activeProfile.targetVideoFps
+        targetFps: Int = SaraviQuirks.activeProfile.targetVideoFps,
+        maxLongEdge: Int = 2560
     ): EncoderProfile {
         val mimes = if (preferHevc) {
             listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -81,8 +82,9 @@ class SaraviVideoRecorder(private val context: Context) {
         val candidates = listOf(
             Triple(1440, 2560, 44_000_000), // True 2K portrait
             Triple(1080, 1920, 32_000_000), // Full HD portrait
-            Triple(720, 1280, 18_000_000)   // Safe HD fallback
-        )
+            Triple(720, 1280, 18_000_000)   // Smooth HD portrait matching 720p screens
+        ).filter { maxOf(it.first, it.second) <= maxLongEdge }
+            .ifEmpty { listOf(Triple(720, 1280, 18_000_000)) }
         val fpsOptions = when {
             targetFps >= 60 -> listOf(60, 30)
             targetFps <= 24 -> listOf(24, 30)
@@ -96,7 +98,6 @@ class SaraviVideoRecorder(private val context: Context) {
                     if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
                     val vCaps = try { info.getCapabilitiesForType(mime).videoCapabilities } catch (_: Throwable) { null } ?: continue
                     for ((w, h, br) in candidates) {
-                        // Match exact orientation so MediaTek AVC never receives unsupported portrait 1440x2560
                         val sizeOk = try {
                             vCaps.areSizeAndRateSupported(w, h, fps.toDouble())
                         } catch (_: Throwable) {
@@ -109,14 +110,19 @@ class SaraviVideoRecorder(private val context: Context) {
                 }
             }
         }
-        return EncoderProfile(1080, 1920, 28_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
+        return if (maxLongEdge <= 1280) {
+            EncoderProfile(720, 1280, 16_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
+        } else {
+            EncoderProfile(1080, 1920, 28_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun start(
         targetFps: Int = SaraviQuirks.activeProfile.targetVideoFps,
         forcedSize: Size? = null,
-        rotationHint: Int = 0
+        rotationHint: Int = 0,
+        maxLongEdge: Int = 2560
     ): Pair<Surface, EncoderProfile>? {
         if (isRecording.get()) {
             val s = inputSurface
@@ -131,12 +137,12 @@ class SaraviVideoRecorder(private val context: Context) {
                 EncoderProfile(720, 480, 8_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
             ).distinctBy { "${it.width}x${it.height}@${it.fps}:${it.mime}" }
         } else {
-            val best = selectBestEncoderProfile(targetFps = targetFps)
-            listOf(
-                best,
-                EncoderProfile(1080, 1920, 28_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC),
-                EncoderProfile(720, 1280, 16_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC)
-            ).distinctBy { "${it.width}x${it.height}@${it.fps}:${it.mime}" }
+            val best = selectBestEncoderProfile(targetFps = targetFps, maxLongEdge = maxLongEdge)
+            buildList {
+                add(best)
+                if (maxLongEdge > 1280) add(EncoderProfile(1080, 1920, 28_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC))
+                add(EncoderProfile(720, 1280, 16_000_000, 30, MediaFormat.MIMETYPE_VIDEO_AVC))
+            }.distinctBy { "${it.width}x${it.height}@${it.fps}:${it.mime}" }
         }
 
         val tempDir = File(context.cacheDir, "recordings").also { it.mkdirs() }
@@ -437,7 +443,7 @@ class SaraviVideoRecorder(private val context: Context) {
     ): String {
         val obj = JSONObject().apply {
             put("app", "Saravi")
-            put("version", "3.2.0")
+            put("version", "3.5.0")
             put("optics", "Canon EOS R5 II + EF-S 18-55mm IS STM")
             put("resolution", "${activeProfile?.width}x${activeProfile?.height}")
             put("fps", activeProfile?.fps ?: 30)

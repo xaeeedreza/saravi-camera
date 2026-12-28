@@ -48,6 +48,7 @@ class SaraviGlEngine {
         val tapColorR: Float = 0.5f,
         val tapColorG: Float = 0.5f,
         val tapColorB: Float = 0.5f,
+        val tapTolerance: Float = 0.16f,
         val claheBoost: Float = 0.35f,
         val sharpBoost: Float = 0.36f,
         val portraitLight: Float = 0.0f,
@@ -84,6 +85,13 @@ class SaraviGlEngine {
         private set
 
     @Volatile
+    var liveFps: Int = 0
+        private set
+
+    private var fpsWindowStartMs = 0L
+    private var fpsWindowFrames = 0
+
+    @Volatile
     var onFrameRendered: (() -> Unit)? = null
 
     @Volatile
@@ -111,15 +119,19 @@ class SaraviGlEngine {
     private var oesTextureId = 0
     private var maskTextureId = 0
 
-    // 2-Pass GPU FBO Separable Blur resources (true creamy DSLR bokeh on GLES2 & GLES3!)
+    // Arm Dual-Kawase Pyramid Blur resources (L1=1/4 midBlur, L2=1/8, L3=1/16, Up L3->L2 deepBlur)
     private var blurCopyProgram = 0
-    private var sepBlurProgram = 0
-    private var fboA = 0
-    private var fboB = 0
-    private var blurTexA = 0
-    private var blurTexB = 0
-    private var blurFboW = 0
-    private var blurFboH = 0
+    private var kawaseDownProgram = 0
+    private var kawaseUpProgram = 0
+    private var fboL1 = 0
+    private var fboL2 = 0
+    private var fboL3 = 0
+    private var texL1 = 0
+    private var texL2 = 0
+    private var texL3 = 0
+    private var l1W = 0; private var l1H = 0
+    private var l2W = 0; private var l2H = 0
+    private var l3W = 0; private var l3H = 0
     private var blurFboReady = false
     private var bcPosLoc = -1
     private var bcTexLoc = -1
@@ -131,10 +143,14 @@ class SaraviGlEngine {
     private var bcMirrorLoc = -1
     private var bcFlipLoc = -1
     private var bcCamTexLoc = -1
-    private var sbPosLoc = -1
-    private var sbTexLoc = -1
-    private var sbSrcTexLoc = -1
-    private var sbStepLoc = -1
+    private var kdPosLoc = -1
+    private var kdTexLoc = -1
+    private var kdSrcTexLoc = -1
+    private var kdHalfPxLoc = -1
+    private var kuPosLoc = -1
+    private var kuTexLoc = -1
+    private var kuSrcTexLoc = -1
+    private var kuHalfPxLoc = -1
     @Volatile
     private var hasAiMask = false
     private var maskBuffer: ByteBuffer? = null
@@ -160,7 +176,7 @@ class SaraviGlEngine {
             put(TEX_COORDS); position(0)
         }
 
-    // Uniform / attribute handles (packed vec4 FS uniforms: 7 vec4 + 3 samplers = 10 <= ES2 min 16!)
+    // Uniform / attribute handles (packed vec4 FS uniforms: 7 vec4 + 4 samplers = 11 <= ES2 min 16!)
     private var aPositionLoc = -1
     private var aTexCoordLoc = -1
     private var uStMatrixLoc = -1
@@ -173,6 +189,7 @@ class SaraviGlEngine {
     private var uCameraTexLoc = -1
     private var uMaskTexLoc = -1
     private var uBlurTexLoc = -1
+    private var uBlurMidTexLoc = -1
     private var uTexelBlurLoc = -1
     private var uOpticalParamsLoc = -1
     private var uStyleParamsLoc = -1
@@ -239,7 +256,7 @@ class SaraviGlEngine {
                         if (tryInitWindowGl(winSurf, useEs3 = (ver == 3), includeRecordable = wantRec, tag = tag)) {
                             chosenVer = ver
                             success = true
-                            lastInitDiagnostic = "$shaderDiagnostic | FBO:${if (blurFboReady) "${blurFboW}x${blurFboH}" else "OFF"}"
+                            lastInitDiagnostic = "$shaderDiagnostic | KAWASE:${if (blurFboReady) "${l1W}x${l1H}->${l3W}x${l3H}" else "OFF"}"
                             Log.i(TAG, "EGL window init succeeded: $lastInitDiagnostic")
                             break
                         }
@@ -474,6 +491,7 @@ class SaraviGlEngine {
         uCameraTexLoc = GLES20.glGetUniformLocation(program, "uCameraTex")
         uMaskTexLoc = GLES20.glGetUniformLocation(program, "uMaskTex")
         uBlurTexLoc = GLES20.glGetUniformLocation(program, "uBlurTex")
+        uBlurMidTexLoc = GLES20.glGetUniformLocation(program, "uBlurMidTex")
         uTexelBlurLoc = GLES20.glGetUniformLocation(program, "uTexelBlur")
         uOpticalParamsLoc = GLES20.glGetUniformLocation(program, "uOpticalParams")
         uStyleParamsLoc = GLES20.glGetUniformLocation(program, "uStyleParams")
@@ -536,18 +554,24 @@ class SaraviGlEngine {
     private fun initBlurFbos(useEs3: Boolean, viewW: Int, viewH: Int) {
         releaseBlurFbos()
         try {
-            blurFboW = (viewW / 3).coerceIn(180, 400)
-            blurFboH = (viewH / 3).coerceIn(240, 640)
+            l1W = (viewW / 4).coerceIn(120, 270)
+            l1H = (viewH / 4).coerceIn(160, 480)
+            l2W = (l1W / 2).coerceIn(60, 140)
+            l2H = (l1H / 2).coerceIn(80, 240)
+            l3W = (l2W / 2).coerceIn(32, 72)
+            l3H = (l2H / 2).coerceIn(40, 120)
 
             val bcVs = if (useEs3) SaraviShaders.BLUR_COPY_VERTEX_ES3 else SaraviShaders.BLUR_COPY_VERTEX_ES2
             val bcFs = if (useEs3) SaraviShaders.BLUR_COPY_FRAGMENT_ES3 else SaraviShaders.BLUR_COPY_FRAGMENT_ES2
             blurCopyProgram = linkProgram(bcVs, bcFs)
 
-            val sbVs = if (useEs3) SaraviShaders.SEP_BLUR_VERTEX_ES3 else SaraviShaders.SEP_BLUR_VERTEX_ES2
-            val sbFs = if (useEs3) SaraviShaders.SEP_BLUR_FRAGMENT_ES3 else SaraviShaders.SEP_BLUR_FRAGMENT_ES2
-            sepBlurProgram = linkProgram(sbVs, sbFs)
+            val kVs = if (useEs3) SaraviShaders.KAWASE_VERTEX_ES3 else SaraviShaders.KAWASE_VERTEX_ES2
+            val kdFs = if (useEs3) SaraviShaders.KAWASE_DOWN_FRAGMENT_ES3 else SaraviShaders.KAWASE_DOWN_FRAGMENT_ES2
+            val kuFs = if (useEs3) SaraviShaders.KAWASE_UP_FRAGMENT_ES3 else SaraviShaders.KAWASE_UP_FRAGMENT_ES2
+            kawaseDownProgram = linkProgram(kVs, kdFs)
+            kawaseUpProgram = linkProgram(kVs, kuFs)
 
-            if (blurCopyProgram == 0 || sepBlurProgram == 0) {
+            if (blurCopyProgram == 0 || kawaseDownProgram == 0 || kawaseUpProgram == 0) {
                 releaseBlurFbos()
                 return
             }
@@ -563,29 +587,39 @@ class SaraviGlEngine {
             bcFlipLoc = GLES20.glGetUniformLocation(blurCopyProgram, "uFlipY")
             bcCamTexLoc = GLES20.glGetUniformLocation(blurCopyProgram, "uCameraTex")
 
-            sbPosLoc = GLES20.glGetAttribLocation(sepBlurProgram, "aPosition")
-            sbTexLoc = GLES20.glGetAttribLocation(sepBlurProgram, "aTexCoord")
-            sbSrcTexLoc = GLES20.glGetUniformLocation(sepBlurProgram, "uSourceTex")
-            sbStepLoc = GLES20.glGetUniformLocation(sepBlurProgram, "uTexelStep")
+            kdPosLoc = GLES20.glGetAttribLocation(kawaseDownProgram, "aPosition")
+            kdTexLoc = GLES20.glGetAttribLocation(kawaseDownProgram, "aTexCoord")
+            kdSrcTexLoc = GLES20.glGetUniformLocation(kawaseDownProgram, "uSourceTex")
+            kdHalfPxLoc = GLES20.glGetUniformLocation(kawaseDownProgram, "uHalfPixel")
 
-            val tex = IntArray(2)
-            val fbos = IntArray(2)
-            GLES20.glGenTextures(2, tex, 0)
-            GLES20.glGenFramebuffers(2, fbos, 0)
-            blurTexA = tex[0]; blurTexB = tex[1]
-            fboA = fbos[0]; fboB = fbos[1]
+            kuPosLoc = GLES20.glGetAttribLocation(kawaseUpProgram, "aPosition")
+            kuTexLoc = GLES20.glGetAttribLocation(kawaseUpProgram, "aTexCoord")
+            kuSrcTexLoc = GLES20.glGetUniformLocation(kawaseUpProgram, "uSourceTex")
+            kuHalfPxLoc = GLES20.glGetUniformLocation(kawaseUpProgram, "uHalfPixel")
 
-            for ((fbo, tId) in listOf(fboA to blurTexA, fboB to blurTexB)) {
+            val tex = IntArray(3)
+            val fbos = IntArray(3)
+            GLES20.glGenTextures(3, tex, 0)
+            GLES20.glGenFramebuffers(3, fbos, 0)
+            texL1 = tex[0]; texL2 = tex[1]; texL3 = tex[2]
+            fboL1 = fbos[0]; fboL2 = fbos[1]; fboL3 = fbos[2]
+
+            val levels = listOf(
+                Triple(fboL1, texL1, l1W to l1H),
+                Triple(fboL2, texL2, l2W to l2H),
+                Triple(fboL3, texL3, l3W to l3H)
+            )
+            for ((fbo, tId, dims) in levels) {
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tId)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, blurFboW, blurFboH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, dims.first, dims.second, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
                 GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, tId, 0)
                 if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-                    Log.w(TAG, "Blur FBO incomplete, falling back to single-pass disc bokeh")
+                    Log.w(TAG, "Dual-Kawase FBO incomplete, disabling FBO blur")
                     GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
                     releaseBlurFbos()
                     return
@@ -594,7 +628,7 @@ class SaraviGlEngine {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             blurFboReady = true
             isBlurFboActive = true
-            Log.i(TAG, "3-Tier GPU FBO Blur ready: ${blurFboW}x${blurFboH}")
+            Log.i(TAG, "Dual-Kawase Pyramid ready: L1=${l1W}x${l1H} L2=${l2W}x${l2H} L3=${l3W}x${l3H}")
         } catch (t: Throwable) {
             Log.w(TAG, "initBlurFbos fallback: ${t.message}")
             try { GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0) } catch (_: Throwable) {}
@@ -605,9 +639,9 @@ class SaraviGlEngine {
     private fun renderBlurFboPasses(s: RenderState) {
         if (!blurFboReady || s.bokehStrength <= 0.02f) return
         try {
-            // Pass 0: Copy transformed external camera texture into screen-space blurTexA
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboA)
-            GLES20.glViewport(0, 0, blurFboW, blurFboH)
+            // Pass 0: Copy transformed OES camera texture into L1 (1/4 res midBlur + specular bloom)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboL1)
+            GLES20.glViewport(0, 0, l1W, l1H)
             GLES20.glUseProgram(blurCopyProgram)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -621,24 +655,17 @@ class SaraviGlEngine {
             if (bcFlipLoc >= 0) GLES20.glUniform1f(bcFlipLoc, if (s.flipY) 1f else 0f)
             drawQuad(bcPosLoc, bcTexLoc)
 
-            // 3-Tier Progressive Ping-Pong 11-Tap Separable Gaussian Bokeh (authentic f/1.2 - f/2.8 falloff)
-            GLES20.glUseProgram(sepBlurProgram)
-            if (sbSrcTexLoc >= 0) GLES20.glUniform1i(sbSrcTexLoc, 0)
-
-            val spread1 = 1.4f + s.bokehStrength * 1.4f
-            runSepBlurStep(fboB, blurTexA, spread1 / blurFboW.toFloat(), 0f)
-            runSepBlurStep(fboA, blurTexB, 0f, spread1 / blurFboH.toFloat())
-
-            if (s.bokehStrength > 0.25f) {
-                val spread2 = 2.2f + s.bokehStrength * 2.0f
-                runSepBlurStep(fboB, blurTexA, spread2 / blurFboW.toFloat(), 0f)
-                runSepBlurStep(fboA, blurTexB, 0f, spread2 / blurFboH.toFloat())
-            }
-
-            if (s.bokehStrength > 0.62f) {
-                val spread3 = 3.2f + s.bokehStrength * 2.4f
-                runSepBlurStep(fboB, blurTexA, spread3 / blurFboW.toFloat(), 0f)
-                runSepBlurStep(fboA, blurTexB, 0f, spread3 / blurFboH.toFloat())
+            // Pass 1 & 2: Arm Dual-Kawase Downsample L1 -> L2 (1/8) -> L3 (1/16) (only 5 taps each!)
+            val kScale = 0.85f + s.bokehStrength * 0.95f
+            GLES20.glUseProgram(kawaseDownProgram)
+            if (kdSrcTexLoc >= 0) GLES20.glUniform1i(kdSrcTexLoc, 0)
+            runKawasePass(fboL2, l2W, l2H, texL1, kdPosLoc, kdTexLoc, kdHalfPxLoc, kScale * 0.5f / l1W.toFloat(), kScale * 0.5f / l1H.toFloat())
+            if (s.bokehStrength > 0.22f) {
+                runKawasePass(fboL3, l3W, l3H, texL2, kdPosLoc, kdTexLoc, kdHalfPxLoc, kScale * 0.5f / l2W.toFloat(), kScale * 0.5f / l2H.toFloat())
+                // Pass 3: Dual-Kawase Upsample L3 -> L2 produces ultra-creamy deepBlur in texL2!
+                GLES20.glUseProgram(kawaseUpProgram)
+                if (kuSrcTexLoc >= 0) GLES20.glUniform1i(kuSrcTexLoc, 0)
+                runKawasePass(fboL2, l2W, l2H, texL3, kuPosLoc, kuTexLoc, kuHalfPxLoc, kScale * 0.5f / l3W.toFloat(), kScale * 0.5f / l3H.toFloat())
             }
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         } catch (t: Throwable) {
@@ -647,13 +674,23 @@ class SaraviGlEngine {
         }
     }
 
-    private fun runSepBlurStep(targetFbo: Int, sourceTex: Int, stepX: Float, stepY: Float) {
+    private fun runKawasePass(
+        targetFbo: Int,
+        targetW: Int,
+        targetH: Int,
+        sourceTex: Int,
+        posLoc: Int,
+        texLoc: Int,
+        halfPxLoc: Int,
+        hx: Float,
+        hy: Float
+    ) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targetFbo)
-        GLES20.glViewport(0, 0, blurFboW, blurFboH)
+        GLES20.glViewport(0, 0, targetW, targetH)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sourceTex)
-        if (sbStepLoc >= 0) GLES20.glUniform2f(sbStepLoc, stepX, stepY)
-        drawQuad(sbPosLoc, sbTexLoc)
+        if (halfPxLoc >= 0) GLES20.glUniform2f(halfPxLoc, hx, hy)
+        drawQuad(posLoc, texLoc)
     }
 
     private fun drawQuad(posLoc: Int, texLoc: Int) {
@@ -671,13 +708,14 @@ class SaraviGlEngine {
         isBlurFboActive = false
         try {
             if (blurCopyProgram != 0) { GLES20.glDeleteProgram(blurCopyProgram); blurCopyProgram = 0 }
-            if (sepBlurProgram != 0) { GLES20.glDeleteProgram(sepBlurProgram); sepBlurProgram = 0 }
-            val fbos = intArrayOf(fboA, fboB).filter { it != 0 }.toIntArray()
+            if (kawaseDownProgram != 0) { GLES20.glDeleteProgram(kawaseDownProgram); kawaseDownProgram = 0 }
+            if (kawaseUpProgram != 0) { GLES20.glDeleteProgram(kawaseUpProgram); kawaseUpProgram = 0 }
+            val fbos = intArrayOf(fboL1, fboL2, fboL3).filter { it != 0 }.toIntArray()
             if (fbos.isNotEmpty()) GLES20.glDeleteFramebuffers(fbos.size, fbos, 0)
-            val texs = intArrayOf(blurTexA, blurTexB).filter { it != 0 }.toIntArray()
+            val texs = intArrayOf(texL1, texL2, texL3).filter { it != 0 }.toIntArray()
             if (texs.isNotEmpty()) GLES20.glDeleteTextures(texs.size, texs, 0)
         } catch (_: Throwable) {}
-        fboA = 0; fboB = 0; blurTexA = 0; blurTexB = 0
+        fboL1 = 0; fboL2 = 0; fboL3 = 0; texL1 = 0; texL2 = 0; texL3 = 0
     }
 
     private fun uploadMaskIfDirty() {
@@ -710,6 +748,16 @@ class SaraviGlEngine {
             renderBlurFboPasses(s)
             drawPass(previewWidth, previewHeight, s)
             EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+
+            val nowMs = System.currentTimeMillis()
+            if (fpsWindowStartMs == 0L) fpsWindowStartMs = nowMs
+            fpsWindowFrames++
+            val elapsedMs = nowMs - fpsWindowStartMs
+            if (elapsedMs >= 1000L) {
+                liveFps = ((fpsWindowFrames * 1000f) / elapsedMs.toFloat()).toInt().coerceAtLeast(1)
+                fpsWindowFrames = 0
+                fpsWindowStartMs = nowMs
+            }
             onFrameRendered?.invoke()
 
             if (encoderEglSurface !== EGL14.EGL_NO_SURFACE) {
@@ -719,30 +767,15 @@ class SaraviGlEngine {
                     val nowNs = System.nanoTime()
                     if (encoderStartNs == 0L) encoderStartNs = nowNs
                     val relNs = (nowNs - encoderStartNs).coerceAtLeast(0L)
-                    val baseTsNs = relNs.coerceAtLeast(lastEncoderPtsNs + 16_666_666L)
-                    val encodeState = s.copy(focusPeaking = false, zebraEnabled = false)
-                    if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
-                        drawPass(encoderWidth, encoderHeight, encodeState)
-                        EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, baseTsNs)
-                        EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
-                        lastEncoderPtsNs = baseTsNs
-
-                        if (pace60FpsEncoder && tl == 1) {
-                            val halfStepPts = baseTsNs + 16_666_666L
-                            glHandler.postDelayed({
-                                try {
-                                    if (encoderEglSurface !== EGL14.EGL_NO_SURFACE &&
-                                        halfStepPts > lastEncoderPtsNs &&
-                                        EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
-                                    ) {
-                                        drawPass(encoderWidth, encoderHeight, renderState.copy(focusPeaking = false, zebraEnabled = false))
-                                        EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, halfStepPts)
-                                        EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
-                                        lastEncoderPtsNs = halfStepPts
-                                    }
-                                } catch (_: Throwable) {
-                                }
-                            }, 16L)
+                    // Zero duplicate postDelayed flood: encode every real camera frame once at monotonic wall PTS!
+                    if (lastEncoderPtsNs == 0L || (relNs - lastEncoderPtsNs) >= 14_000_000L) {
+                        val baseTsNs = relNs.coerceAtLeast(lastEncoderPtsNs + 16_666_666L)
+                        val encodeState = s.copy(focusPeaking = false, zebraEnabled = false)
+                        if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
+                            drawPass(encoderWidth, encoderHeight, encodeState)
+                            EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, baseTsNs)
+                            EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+                            lastEncoderPtsNs = baseTsNs
                         }
                     }
                 }
@@ -768,8 +801,12 @@ class SaraviGlEngine {
 
         val useFboBlur = blurFboReady && s.bokehStrength > 0.02f
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useFboBlur) blurTexA else maskTextureId)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useFboBlur) texL2 else maskTextureId)
         if (uBlurTexLoc >= 0) GLES20.glUniform1i(uBlurTexLoc, 2)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (useFboBlur) texL1 else maskTextureId)
+        if (uBlurMidTexLoc >= 0) GLES20.glUniform1i(uBlurMidTexLoc, 3)
 
         if (uStMatrixLoc >= 0) GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
         if (uAspectScaleLoc >= 0) GLES20.glUniform2f(uAspectScaleLoc, s.aspectScaleX, s.aspectScaleY)
@@ -825,7 +862,7 @@ class SaraviGlEngine {
             s.tapColorR,
             s.tapColorG,
             s.tapColorB,
-            1.0f
+            s.tapTolerance
         )
         if (uEnhanceFlagsLoc >= 0) GLES20.glUniform4f(
             uEnhanceFlagsLoc,

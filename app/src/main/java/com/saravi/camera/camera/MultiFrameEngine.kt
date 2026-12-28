@@ -72,7 +72,8 @@ object MultiFrameEngine {
         maskH: Int = 0,
         tapColorR: Float = 0.5f,
         tapColorG: Float = 0.5f,
-        tapColorB: Float = 0.5f
+        tapColorB: Float = 0.5f,
+        tapTolerance: Float = 0.16f
     ): Bitmap {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
@@ -155,10 +156,15 @@ object MultiFrameEngine {
             val tapCb = 128f - 0.168736f * tapR - 0.331264f * tapG + 0.5f * tapB
             val tapCr = 128f + 0.5f * tapR - 0.418688f * tapG - 0.081312f * tapB
 
-            // Precompute silky half-res 2-pass separable blurred layer matching GPU FBO viewfinder!
-            val blurLayer = if (doBokeh) buildHalfResBlurredPixels(srcSnapshot, w, h, (6 + (bokehStrength * 14f).roundToInt()).coerceIn(5, 22)) else null
+            // Precompute 2-stage silky pyramid (midBlur + deepBlur) matching GPU Dual-Kawase 1:1!
+            val midRad = (3 + (bokehStrength * 5f).roundToInt()).coerceIn(3, 9)
+            val deepRad = (9 + (bokehStrength * 14f).roundToInt()).coerceIn(8, 24)
+            val midBlurLayer = if (doBokeh) buildHalfResBlurredPixels(srcSnapshot, w, h, midRad) else null
+            val deepBlurLayer = if (doBokeh) buildHalfResBlurredPixels(srcSnapshot, w, h, deepRad) else null
             val blurW = max(2, w / 2)
             val blurH = max(2, h / 2)
+            val tapLumNorm = (0.299f * tapR + 0.587f * tapG + 0.114f * tapB) / 255f
+            val adaptTol = tapTolerance.coerceIn(0.09f, 0.34f)
 
             for (y in 0 until h) {
                 val yUp = max(0, y - 1) * w
@@ -238,27 +244,27 @@ object MultiFrameEngine {
 
                     val nx = x.toFloat() / max(1, w - 1).toFloat()
 
-                    // AI-Matte + Joint Bilateral + Tilt-Shift 2-Pass Separable Blur (matches live GPU FBO 1:1!)
-                    if (doBokeh && blurLayer != null) {
+                    // Adaptive Object-Affinity + C² Quintic Feathered 2-Stage Blur (matches GPU Dual-Kawase 1:1!)
+                    if (doBokeh && midBlurLayer != null && deepBlurLayer != null) {
                         val coc = if (focusPlaneMode == FocusPlaneMode.TILT_PLANE) {
-                            val bandDist = abs(ny - focusY) / max(focusRadiusY * 0.65f, 0.06f)
-                            val planeSharp = 1f - smoothstep(0.45f, 1.35f, bandDist)
+                            val bandDist = abs(ny - focusY) / max(focusRadiusY * 0.72f, 0.07f)
+                            val planeSharp = 1f - smootherstep01((bandDist - 0.35f) / 1.25f)
                             (1f - planeSharp) * bokehStrength
                         } else {
                             val dx = (nx - focusX) / max(focusRadiusX, 0.08f)
                             val dy = (ny - focusY) / max(focusRadiusY, 0.09f)
                             val dist = sqrt(dx * dx + dy * dy)
-                            val coreZone = 1f - smoothstep(0.55f, 1.15f, dist)
-                            val chromaDiff = (sqrt((cCb - tapCb) * (cCb - tapCb) + (cCr - tapCr) * (cCr - tapCr)) / 255f) * 1.85f
-                            val lumaDiff = (abs(cY - (0.299f * tapR + 0.587f * tapG + 0.114f * tapB)) / 255f) * 0.55f
-                            val colorAffinity = 1f - smoothstep(0.06f, 0.24f, chromaDiff + lumaDiff)
-                            val outerReach = 1f - smoothstep(0.65f, 1.75f, dist)
-                            var objectZone = max(coreZone * (0.45f + 0.55f * colorAffinity), colorAffinity * outerReach * 0.95f).coerceIn(0f, 1f)
-                            objectZone = max(objectZone, 1f - smoothstep(0.32f, 0.68f, dist))
+                            val coreLock = 1f - smootherstep01((dist - 0.25f) / 0.45f)
+                            val coreFeather = 1f - smootherstep01((dist - 0.42f) / 1.26f)
+                            val featDist = (sqrt((cCb - tapCb) * (cCb - tapCb) + (cCr - tapCr) * (cCr - tapCr)) / 255f) * 1.9f +
+                                abs(cY / 255f - tapLumNorm) * 0.45f
+                            val aff = 1f - smootherstep01((featDist - adaptTol * 0.45f) / (adaptTol * 1.45f))
+                            val outerReach = 1f - smootherstep01((dist - 0.55f) / 1.45f)
+                            val objectZone = max(coreLock, max(coreFeather * (0.35f + 0.65f * aff), aff * outerReach * 0.96f)).coerceIn(0f, 1f)
                             val focusZone = if (hasMask) {
                                 val mxIdx = (nx * (maskW - 1)).roundToInt().coerceIn(0, maskW - 1)
                                 val maskVal = (aiMask!![myIdx + mxIdx].toInt() and 0xFF) / 255f
-                                max(smoothstep(0.30f, 0.65f, maskVal), objectZone * 0.65f)
+                                max(smootherstep01((maskVal - 0.25f) / 0.45f), objectZone * 0.65f)
                             } else {
                                 objectZone
                             }
@@ -269,16 +275,24 @@ object MultiFrameEngine {
                             }
                         }
                         if (coc > 0.01f) {
-                            val blendAmt = smoothstep(0f, 0.92f, coc.coerceIn(0f, 1f))
-                            val bx = (x / 2).coerceIn(0, blurW - 1)
-                            val by = (y / 2).coerceIn(0, blurH - 1)
-                            val bp = blurLayer[by * blurW + bx]
-                            val br = ((bp shr 16) and 0xFF).toFloat()
-                            val bg = ((bp shr 8) and 0xFF).toFloat()
-                            val bb = (bp and 0xFF).toFloat()
-                            r = r * (1f - blendAmt) + br * blendAmt
-                            g = g * (1f - blendAmt) + bg * blendAmt
-                            b = b * (1f - blendAmt) + bb * blendAmt
+                            val cAmt = smootherstep01(coc)
+                            val bIdx = (y / 2).coerceIn(0, blurH - 1) * blurW + (x / 2).coerceIn(0, blurW - 1)
+                            val mp = midBlurLayer[bIdx]
+                            val mrB = ((mp shr 16) and 0xFF).toFloat()
+                            val mgB = ((mp shr 8) and 0xFF).toFloat()
+                            val mbB = (mp and 0xFF).toFloat()
+                            if (cAmt < 0.5f) {
+                                val t = (cAmt * 2f).coerceIn(0f, 1f)
+                                r = r * (1f - t) + mrB * t
+                                g = g * (1f - t) + mgB * t
+                                b = b * (1f - t) + mbB * t
+                            } else {
+                                val dp = deepBlurLayer[bIdx]
+                                val t = (cAmt * 2f - 1f).coerceIn(0f, 1f)
+                                r = mrB * (1f - t) + ((dp shr 16) and 0xFF).toFloat() * t
+                                g = mgB * (1f - t) + ((dp shr 8) and 0xFF).toFloat() * t
+                                b = mbB * (1f - t) + (dp and 0xFF).toFloat() * t
+                            }
                         }
                     }
 
@@ -544,6 +558,11 @@ object MultiFrameEngine {
             }
         }
         return cur
+    }
+
+    private fun smootherstep01(t: Float): Float {
+        val x = t.coerceIn(0f, 1f)
+        return x * x * x * (x * (x * 6f - 15f) + 10f)
     }
 
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {

@@ -59,8 +59,10 @@ jobs:
               ("MAIN_ES2", "VERTEX_SHADER_ES2", "FRAGMENT_SHADER_ES2"),
               ("BLUR_COPY_ES3", "BLUR_COPY_VERTEX_ES3", "BLUR_COPY_FRAGMENT_ES3"),
               ("BLUR_COPY_ES2", "BLUR_COPY_VERTEX_ES2", "BLUR_COPY_FRAGMENT_ES2"),
-              ("SEP_BLUR_ES3", "SEP_BLUR_VERTEX_ES3", "SEP_BLUR_FRAGMENT_ES3"),
-              ("SEP_BLUR_ES2", "SEP_BLUR_VERTEX_ES2", "SEP_BLUR_FRAGMENT_ES2"),
+              ("KAWASE_DOWN_ES3", "KAWASE_VERTEX_ES3", "KAWASE_DOWN_FRAGMENT_ES3"),
+              ("KAWASE_DOWN_ES2", "KAWASE_VERTEX_ES2", "KAWASE_DOWN_FRAGMENT_ES2"),
+              ("KAWASE_UP_ES3", "KAWASE_VERTEX_ES3", "KAWASE_UP_FRAGMENT_ES3"),
+              ("KAWASE_UP_ES2", "KAWASE_VERTEX_ES2", "KAWASE_UP_FRAGMENT_ES2"),
               ("PASSTHROUGH_ES2", "PASSTHROUGH_VERTEX_ES2", "PASSTHROUGH_FRAGMENT_ES2"),
           ]
           with tempfile.TemporaryDirectory() as td:
@@ -75,7 +77,7 @@ jobs:
                   if r.stderr.strip(): print(r.stderr.strip())
                   if r.returncode != 0:
                       sys.exit(1)
-          print("ALL 7 GLSL ES2/ES3 SHADER PAIRS COMPILED AND LINKED CLEANLY!")
+          print("ALL 9 GLSL ES2/ES3 SHADER PAIRS COMPILED AND LINKED CLEANLY!")
           PY
 
       - name: Assemble Debug & Unsigned Release APKs

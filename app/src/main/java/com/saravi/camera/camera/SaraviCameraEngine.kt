@@ -52,6 +52,10 @@ class SaraviCameraEngine(context: Context) {
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val displayLongPx = maxOf(
+        context.resources.displayMetrics.widthPixels,
+        context.resources.displayMetrics.heightPixels
+    )
     private val bgThread = HandlerThread("SaraviCamera2").also { it.start() }
     private val bgHandler = Handler(bgThread.looper)
     private val sessionExecutor = Executors.newSingleThreadExecutor()
@@ -869,12 +873,23 @@ class SaraviCameraEngine(context: Context) {
     }
 
     private fun pickPreferredPreviewSize(sizes: Array<out Size>): Size {
-        val bounded = sizes.filter { it.width <= 1920 && it.height <= 1440 }
-        return bounded.firstOrNull { it.width == 1920 && it.height == 1080 }
-            ?: bounded.firstOrNull { it.width == 1440 && it.height == 1080 }
-            ?: bounded.firstOrNull { it.width == 1280 && it.height == 720 }
-            ?: bounded.maxByOrNull { it.width.toLong() * it.height }
-            ?: Size(1280, 720)
+        // Match preview YUV decode size to actual screen resolution (cuts OES cost >2x on 720p phones!)
+        val maxW = if (displayLongPx <= 1440) 1280 else 1920
+        val maxH = if (displayLongPx <= 1440) 960 else 1440
+        val bounded = sizes.filter { it.width <= maxW && it.height <= maxH }
+        return if (maxW <= 1280) {
+            bounded.firstOrNull { it.width == 1280 && it.height == 720 }
+                ?: bounded.firstOrNull { it.width == 960 && it.height == 720 }
+                ?: bounded.firstOrNull { it.width == 1280 && it.height == 960 }
+                ?: bounded.maxByOrNull { it.width.toLong() * it.height }
+                ?: Size(1280, 720)
+        } else {
+            bounded.firstOrNull { it.width == 1920 && it.height == 1080 }
+                ?: bounded.firstOrNull { it.width == 1440 && it.height == 1080 }
+                ?: bounded.firstOrNull { it.width == 1280 && it.height == 720 }
+                ?: bounded.maxByOrNull { it.width.toLong() * it.height }
+                ?: Size(1280, 720)
+        }
     }
 
     private fun pickPreferredDirectVideoSize(sizes: Array<out Size>, fallback: Size): Size {

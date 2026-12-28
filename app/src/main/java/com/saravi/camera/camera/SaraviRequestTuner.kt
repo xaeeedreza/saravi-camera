@@ -262,19 +262,23 @@ object SaraviRequestTuner {
             }
         }
 
-        // 10. Target FPS (24 / 30 / 60) in video modes
-        if (isVideoMode) {
-            safeSet {
-                val available = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                if (!available.isNullOrEmpty()) {
-                    val chosen = when {
+        // 10. Target FPS (24 / 30 / 60 in video, keep smooth 12..30+ ceiling in photo/portrait indoors)
+        safeSet {
+            val available = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            if (!available.isNullOrEmpty()) {
+                val chosen = if (isVideoMode) {
+                    when {
                         tuning.targetFps >= 60 && sensor.fps60Range != null -> sensor.fps60Range
                         tuning.targetFps <= 24 -> available.minByOrNull { abs(it.upper - 24) * 10 + abs(it.lower - 24) }
                         else -> sensor.maxFpsRange
                     }
-                    if (chosen != null && available.contains(chosen)) {
-                        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosen)
-                    }
+                } else {
+                    available.filter { it.upper >= 30 && it.lower >= 10 }
+                        .maxByOrNull { it.lower * 10 + it.upper }
+                        ?: sensor.maxFpsRange
+                }
+                if (chosen != null && available.contains(chosen)) {
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosen)
                 }
             }
         }

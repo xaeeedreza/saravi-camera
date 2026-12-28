@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.*
 import android.util.AttributeSet
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import com.saravi.camera.camera.SaraviCameraEngine
 import com.saravi.camera.core.GridOverlayMode
@@ -52,7 +53,22 @@ class FocusOverlayView @JvmOverloads constructor(
     var onTapNormalized: ((Float, Float) -> Unit)? = null
     var onDragNormalized: ((Float, Float) -> Unit)? = null
     var onDragEndNormalized: ((Float, Float) -> Unit)? = null
+    var onPinchScaleRadius: ((Float) -> Unit)? = null
     private var isDragging = false
+    private val featherPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                if (focusZoneMode != 0) {
+                    focusZoneRadiusNorm = (focusZoneRadiusNorm * detector.scaleFactor).coerceIn(0.10f, 0.52f)
+                    onPinchScaleRadius?.invoke(focusZoneRadiusNorm)
+                    return true
+                }
+                return false
+            }
+        }
+    )
 
     private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FFFFD60A")
@@ -158,15 +174,41 @@ class FocusOverlayView @JvmOverloads constructor(
 
             when (focusZoneMode) {
                 1, 2 -> {
-                    zonePaint.color = if (focusZoneMode == 2) Color.parseColor("#AA1BC4B9") else Color.parseColor("#AAFFD60A")
+                    val accent = if (focusZoneMode == 2) Color.rgb(27, 196, 185) else Color.rgb(255, 214, 10)
+                    zonePaint.color = Color.argb(170, Color.red(accent), Color.green(accent), Color.blue(accent))
                     val zrx = focusZoneRadiusNorm * w
                     val zry = (focusZoneRadiusNorm * 1.18f) * h
+                    // Soft feathered outer gradient ring visualizing gradual C² opacity roll-off
+                    val outerR = maxOf(zrx, zry) * 1.48f
+                    featherPaint.shader = RadialGradient(
+                        rx, ry, outerR.coerceAtLeast(10f),
+                        intArrayOf(
+                            Color.argb(0, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                            Color.argb(46, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                            Color.argb(0, Color.red(accent), Color.green(accent), Color.blue(accent))
+                        ),
+                        floatArrayOf(0.45f, 0.72f, 1.0f),
+                        Shader.TileMode.CLAMP
+                    )
+                    canvas.drawOval(RectF(rx - zrx * 1.45f, ry - zry * 1.45f, rx + zrx * 1.45f, ry + zry * 1.45f), featherPaint)
                     canvas.drawOval(RectF(rx - zrx, ry - zry, rx + zrx, ry + zry), zonePaint)
                 }
                 3 -> {
                     val bandHalfH = (focusZoneRadiusNorm * 0.72f * h).coerceAtLeast(36f)
+                    val featherSpan = (bandHalfH * 0.85f).coerceAtLeast(24f)
                     val topY = (ry - bandHalfH).coerceIn(0f, h)
                     val botY = (ry + bandHalfH).coerceIn(0f, h)
+                    // Soft vertical gradient bands showing progressive Tilt-Shift roll-off
+                    featherPaint.shader = LinearGradient(
+                        0f, (topY - featherSpan).coerceAtLeast(0f), 0f, topY,
+                        Color.argb(0, 255, 214, 10), Color.argb(40, 255, 214, 10), Shader.TileMode.CLAMP
+                    )
+                    canvas.drawRect(0f, (topY - featherSpan).coerceAtLeast(0f), w, topY, featherPaint)
+                    featherPaint.shader = LinearGradient(
+                        0f, botY, 0f, (botY + featherSpan).coerceAtMost(h),
+                        Color.argb(40, 255, 214, 10), Color.argb(0, 255, 214, 10), Shader.TileMode.CLAMP
+                    )
+                    canvas.drawRect(0f, botY, w, (botY + featherSpan).coerceAtMost(h), featherPaint)
                     zonePaint.color = Color.parseColor("#CCFFD60A")
                     canvas.drawLine(0f, topY, w, topY, zonePaint)
                     canvas.drawLine(0f, botY, w, botY, zonePaint)
@@ -189,6 +231,8 @@ class FocusOverlayView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (width <= 0 || height <= 0) return true
+        scaleDetector.onTouchEvent(event)
+        if (scaleDetector.isInProgress || event.pointerCount > 1) return true
         val nx = (event.x / width).coerceIn(0f, 1f)
         val ny = (event.y / height).coerceIn(0f, 1f)
         when (event.actionMasked) {

@@ -125,6 +125,11 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private var tapColorR = 0.5f
     private var tapColorG = 0.5f
     private var tapColorB = 0.5f
+    private var tapTolerance = 0.16f
+    private var isUserDraggingFocus = false
+    private var lastDragColorSampleMs = 0L
+    private var lastSegSampleMs = 0L
+    private var lastLiveFpsShown = 0
     private var latestAiMask: ByteArray? = null
     private var latestAiMaskW = 0
     private var latestAiMaskH = 0
@@ -194,6 +199,7 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 tapColorR = tapColorR,
                 tapColorG = tapColorG,
                 tapColorB = tapColorB,
+                tapTolerance = tapTolerance,
                 claheBoost = evo.claheBoost,
                 sharpBoost = evo.sharpBoost,
                 portraitLight = portraitLight,
@@ -202,46 +208,59 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             )
 
             val now = System.currentTimeMillis()
-            val sampleInterval = if (effectiveBokeh > 0.04f || histogramEnabled) 200L else 350L
-            // Periodic non-blocking sample for Auto-Evolution + histogram + gated AI segmentation mask
-            if (now - lastAuxSampleMs > sampleInterval) {
-                lastAuxSampleMs = now
-                if (binding.viewfinderTexture.isAvailable) {
-                    val sampleBmp = try { binding.viewfinderTexture.getBitmap(160, 120) } catch (_: Throwable) { null }
-                    if (sampleBmp != null) {
-                        val t0 = System.nanoTime()
-                        if (histogramEnabled) {
-                            val bins = computeHistogram64(sampleBmp)
-                            binding.histogramView.updateBins(bins)
-                        }
-                        if (effectiveBokeh > 0.04f && !focusEngine.lockedManualTap && segmenter.isAvailable) {
-                            segmenter.processBitmapAsync(sampleBmp) { mask, mw, mh ->
-                                var fg = 0
-                                val total = mw * mh
-                                for (i in 0 until minOf(mask.size, total)) {
-                                    if ((mask[i].toInt() and 0xFF) > 128) fg++
-                                }
-                                val cov = if (total > 0) fg.toFloat() / total.toFloat() else 0f
-                                if (cov in 0.06f..0.78f && !focusEngine.lockedManualTap) {
-                                    latestAiMask = mask
-                                    latestAiMaskW = mw
-                                    latestAiMaskH = mh
-                                    glEngine.updateAiMask(mask, mw, mh)
-                                } else {
-                                    glEngine.clearAiMask()
-                                }
-                                autoEvolution.observeFrameAndEvolve(sampleBmp, effLowLightGain, (System.nanoTime() - t0) / 1_000_000.0)
-                                try { sampleBmp.recycle() } catch (_: Throwable) {}
+            // CRITICAL FPS FIX: NEVER stall the GPU with TextureView.getBitmap() during recording/drag,
+            // and throttle idle auto-evolution to >=2000ms (was 200ms synchronous glReadPixels!).
+            val histDue = histogramEnabled && (now - lastAuxSampleMs > 650L)
+            val evoDue = !isRecording && !isUserDraggingFocus && (now - lastAuxSampleMs > 2000L)
+            val segDue = !isRecording && !isUserDraggingFocus &&
+                effectiveBokeh > 0.04f &&
+                !focusEngine.lockedManualTap &&
+                (currentMode == CaptureMode.PORTRAIT || currentMode == CaptureMode.CINEMATIC) &&
+                segmenter.isAvailable &&
+                (now - lastSegSampleMs > 900L)
+
+            if ((histDue || evoDue || segDue) && binding.viewfinderTexture.isAvailable) {
+                if (histDue || evoDue) lastAuxSampleMs = now
+                if (segDue) lastSegSampleMs = now
+                val sampleBmp = try { binding.viewfinderTexture.getBitmap(96, 72) } catch (_: Throwable) { null }
+                if (sampleBmp != null) {
+                    val t0 = System.nanoTime()
+                    if (histDue) {
+                        val bins = computeHistogram64(sampleBmp)
+                        binding.histogramView.updateBins(bins)
+                    }
+                    if (segDue) {
+                        segmenter.processBitmapAsync(sampleBmp) { mask, mw, mh ->
+                            var fg = 0
+                            val total = mw * mh
+                            for (i in 0 until minOf(mask.size, total)) {
+                                if ((mask[i].toInt() and 0xFF) > 128) fg++
                             }
-                        } else {
-                            glEngine.clearAiMask()
-                            autoEvolution.observeFrameAndEvolve(sampleBmp, effLowLightGain, (System.nanoTime() - t0) / 1_000_000.0)
+                            val cov = if (total > 0) fg.toFloat() / total.toFloat() else 0f
+                            if (cov in 0.06f..0.78f && !focusEngine.lockedManualTap) {
+                                latestAiMask = mask
+                                latestAiMaskW = mw
+                                latestAiMaskH = mh
+                                glEngine.updateAiMask(mask, mw, mh)
+                            } else {
+                                glEngine.clearAiMask()
+                            }
+                            if (evoDue) autoEvolution.observeFrameAndEvolve(sampleBmp, effLowLightGain, (System.nanoTime() - t0) / 1_000_000.0)
                             try { sampleBmp.recycle() } catch (_: Throwable) {}
                         }
+                    } else {
+                        if (effectiveBokeh <= 0.04f) glEngine.clearAiMask()
+                        if (evoDue) autoEvolution.observeFrameAndEvolve(sampleBmp, effLowLightGain, (System.nanoTime() - t0) / 1_000_000.0)
+                        try { sampleBmp.recycle() } catch (_: Throwable) {}
                     }
                 }
             } else if (effectiveBokeh <= 0.04f) {
                 glEngine.clearAiMask()
+            }
+
+            if (!isRecording && glEngine.liveFps != lastLiveFpsShown && glEngine.liveFps > 0) {
+                lastLiveFpsShown = glEngine.liveFps
+                updateStatusBadge()
             }
 
             if (now - lastWatchdogCheckMs > 1800L) {
@@ -258,12 +277,12 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                 val mm = sec / 60L
                 val ss = sec % 60L
                 val vu = (videoRecorder.lastAudioLevel * 100).roundToInt()
-                val lensTag = if (isFrontFacing) "SELFIE" else "REAR"
                 val recTag = if (isDirectRecording) "DIR" else activeGlTag
                 val resTag = videoRecorder.activeProfile?.let { "${it.width}x${it.height}" } ?: "REC"
-                binding.tvStatusBadge.text = String.format("REC %02d:%02d • %s %dfps %s • %s • MIC %d%%", mm, ss, resTag, fpsMode.fps, speedMode.shortLabel, recTag, vu)
+                val shownFps = if (glEngine.liveFps > 0) glEngine.liveFps else fpsMode.fps
+                binding.tvStatusBadge.text = String.format("REC %02d:%02d • %s %dfps %s • %s • MIC %d%%", mm, ss, resTag, shownFps, speedMode.shortLabel, recTag, vu)
             }
-            uiHandler.postDelayed(this, 33L)
+            uiHandler.postDelayed(this, 66L)
         }
     }
 
@@ -718,15 +737,29 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
         }
 
         binding.focusOverlay.onDragNormalized = { nx, ny ->
+            isUserDraggingFocus = true
             manualFocusOverride = false
             glEngine.clearAiMask()
             focusEngine.dragFocusSpot(nx, ny)
-            sampleTapColor(nx, ny)
+            val tNow = System.currentTimeMillis()
+            if (tNow - lastDragColorSampleMs >= 280L) {
+                lastDragColorSampleMs = tNow
+                sampleTapColor(nx, ny)
+            }
             binding.focusOverlay.focusZoneRadiusNorm = focusEngine.radiusX
         }
 
         binding.focusOverlay.onDragEndNormalized = { nx, ny ->
+            isUserDraggingFocus = false
+            sampleTapColor(nx, ny)
             triggerOpticalAfAt(nx, ny)
+        }
+
+        binding.focusOverlay.onPinchScaleRadius = { newRad ->
+            focusEngine.setZoneRadius(newRad)
+            val pct = (((newRad - 0.10f) / 0.42f) * 100f).roundToInt().coerceIn(0, 100)
+            binding.seekFocusDist.progress = pct
+            binding.tvFocusDist.text = "ZONE ${(newRad * 100).roundToInt()}%"
         }
 
         binding.zoomWheel.onZoomChanged = { z -> applyZoom(z) }
@@ -916,22 +949,37 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             val bmp = binding.viewfinderTexture.getBitmap(96, 96) ?: return
             val cx = (nx * (bmp.width - 1)).roundToInt().coerceIn(0, bmp.width - 1)
             val cy = (ny * (bmp.height - 1)).roundToInt().coerceIn(0, bmp.height - 1)
+            // 9x9 patch computes BOTH object mean RGB and local variance -> adaptive object tolerance!
             var sumR = 0f; var sumG = 0f; var sumB = 0f; var cnt = 0
-            for (dy in -2..2) {
-                for (dx in -2..2) {
+            val rs = FloatArray(81); val gs = FloatArray(81); val bs = FloatArray(81)
+            for (dy in -4..4) {
+                for (dx in -4..4) {
                     val px = (cx + dx).coerceIn(0, bmp.width - 1)
                     val py = (cy + dy).coerceIn(0, bmp.height - 1)
                     val col = bmp.getPixel(px, py)
-                    sumR += Color.red(col)
-                    sumG += Color.green(col)
-                    sumB += Color.blue(col)
+                    val r = Color.red(col) / 255f
+                    val g = Color.green(col) / 255f
+                    val b = Color.blue(col) / 255f
+                    rs[cnt] = r; gs[cnt] = g; bs[cnt] = b
+                    sumR += r; sumG += g; sumB += b
                     cnt++
                 }
             }
             if (cnt > 0) {
-                tapColorR = (sumR / (cnt * 255f)).coerceIn(0f, 1f)
-                tapColorG = (sumG / (cnt * 255f)).coerceIn(0f, 1f)
-                tapColorB = (sumB / (cnt * 255f)).coerceIn(0f, 1f)
+                val mr = (sumR / cnt).coerceIn(0f, 1f)
+                val mg = (sumG / cnt).coerceIn(0f, 1f)
+                val mb = (sumB / cnt).coerceIn(0f, 1f)
+                var varSum = 0f
+                for (i in 0 until cnt) {
+                    val dr = rs[i] - mr; val dg = gs[i] - mg; val db = bs[i] - mb
+                    varSum += dr * dr + dg * dg + db * db
+                }
+                val std = kotlin.math.sqrt((varSum / cnt).toDouble()).toFloat()
+                tapColorR = mr
+                tapColorG = mg
+                tapColorB = mb
+                // Uniform objects (cup/lid) => tight 0.10..0.14; textured objects (face/fabric) => adaptive 0.18..0.34
+                tapTolerance = (0.095f + std * 1.15f).coerceIn(0.09f, 0.34f)
             }
             bmp.recycle()
         } catch (_: Throwable) {
@@ -1293,14 +1341,21 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
             try { actionSound.play(MediaActionSound.START_VIDEO_RECORDING) } catch (_: Throwable) {}
             focusEngine.startRecording()
             val directSensor = cameraEngine.activeSensor
+            val recMaxEdge = if (viewWidth <= 800) 1280 else 1920
             val started = if (useDirectBypass) {
                 videoRecorder.start(
                     targetFps = fpsMode.fps,
                     forcedSize = directSensor?.bestDirectVideoSize,
-                    rotationHint = directSensor?.sensorOrientation ?: 90
+                    rotationHint = directSensor?.sensorOrientation ?: 90,
+                    maxLongEdge = recMaxEdge
                 )
             } else {
-                videoRecorder.start(targetFps = fpsMode.fps, forcedSize = null, rotationHint = 0)
+                videoRecorder.start(
+                    targetFps = if (directSensor?.fps60Range != null) fpsMode.fps else minOf(fpsMode.fps, 30),
+                    forcedSize = null,
+                    rotationHint = 0,
+                    maxLongEdge = recMaxEdge
+                )
             }
             if (started != null) {
                 val (surf, profile) = started
@@ -1357,9 +1412,10 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
         val s = cameraEngine.activeSensor ?: return
         val split = cameraEngine.lensCoordinator.splitZoom(s, currentUiZoom)
         val role = if (s.isFrontFacing) "SELFIE" else if (s.role == LensRole.REAR_ULTRA) "ULTRA" else "REAR"
+        val fpsLabel = if (glEngine.liveFps > 0) "${glEngine.liveFps}fps" else "${fpsMode.fps}fps"
         binding.tvStatusBadge.text = String.format(
-            "2K %dfps • %s %dmm (%.1fx) • %s",
-            fpsMode.fps, role, split.equivMm, split.uiZoom, activeGlTag
+            "%s %dmm (%.1fx) • %s • %s",
+            role, split.equivMm, split.uiZoom, fpsLabel, activeGlTag
         )
     }
 
@@ -1416,11 +1472,11 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
     private fun showHardwareInspectorDialog() {
         val quirks = SaraviQuirks.activeProfile
         val sb = StringBuilder()
-        sb.appendLine("Saravi v3.4.0 • ${quirks.profileName}")
+        sb.appendLine("Saravi v3.5.0 • ${quirks.profileName}")
         sb.appendLine("Optics: Canon EOS R5 II + EF-S 18-55mm IS STM")
         sb.appendLine("Auto-Evolution: ${autoEvolution.statusSummary()}")
-        sb.appendLine("AI Seg: ${if (segmenter.isAvailable) "ML Kit Selfie ACTIVE" else "fallback"} | Pipeline: $activeGlTag / $activeStreamMode")
-        sb.appendLine("FullShader: ${glEngine.isFullShaderActive} | BlurFBO: ${glEngine.isBlurFboActive} | AF State: ${cameraEngine.lastAfStateName}")
+        sb.appendLine("AI Seg: ${if (segmenter.isAvailable) "ML Kit Selfie ACTIVE" else "fallback"} | Pipeline: $activeGlTag / $activeStreamMode | LiveFPS: ${glEngine.liveFps}")
+        sb.appendLine("FullShader: ${glEngine.isFullShaderActive} | DualKawase: ${glEngine.isBlurFboActive} | AF State: ${cameraEngine.lastAfStateName}")
         sb.appendLine("GL Diag: ${glEngine.lastInitDiagnostic}")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
         sb.appendLine("Safe HW ISP Zoom Cap: ${quirks.maxSafeHardwareZoom}x (GPU up to ${quirks.defaultMaxVirtualZoom}x)")
@@ -1538,7 +1594,8 @@ class MainActivity : AppCompatActivity(), SaraviCameraEngine.Listener, SensorEve
                         maskH = latestAiMaskH,
                         tapColorR = tapColorR,
                         tapColorG = tapColorG,
-                        tapColorB = tapColorB
+                        tapColorB = tapColorB,
+                        tapTolerance = tapTolerance
                     )
                     SaraviMediaStore.saveBitmapJpeg(this, bmp, prefix = if (sensor.isFrontFacing) "SARAVI_2K_SELFIE" else "SARAVI_2K_REAR")
                     if (captureRawDng && !sensor.supportsRaw) {
